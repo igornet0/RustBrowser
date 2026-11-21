@@ -8,6 +8,7 @@ members = [
     "crates/browser-app",
     "crates/browser-ipc",
     "crates/browser-automation",
+    "crates/browser-vpn",
 ]
 default-members = ["crates/browser-app"]
 
@@ -26,6 +27,8 @@ browser-profile = { path = "crates/browser-profile" }
 browser-ui = { path = "crates/browser-ui" }
 browser-ipc = { path = "crates/browser-ipc" }
 browser-automation = { path = "crates/browser-automation" }
+browser-vpn = { path = "crates/browser-vpn" }
+ssc = { git = "https://github.com/igornet0/SSC", branch = "main", version = "0.1.0" }
 
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -59,6 +62,13 @@ keyring = "3"
 aes-gcm = "0.10"
 rand = "0.8"
 zeroize = "1"
+
+# Patched servo-net: hyper's h2 client caps response header lists at 16 KiB,
+# which rejects large sites (YouTube sends ~20 KiB of headers) with
+# `REQUEST_HEADER_FIELDS_TOO_LARGE` -> "client error (SendRequest)".
+# See vendor/servo-net/connector.rs (MAX_HEADER_LIST_SIZE).
+[patch.crates-io]
+servo-net = { path = "vendor/servo-net" }
 
 [profile.dev.package."*"]
 opt-level = 2

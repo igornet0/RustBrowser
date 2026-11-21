@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rust Browser
+Comment=Desktop browser powered by Servo
+Exec=rust-browser
+Icon=rust-browser
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=true

@@ -53,8 +53,31 @@ pub fn draw_chrome(
         .exact_size(size::TAB_H + 8.0)
         .frame(theme::tab_strip_frame())
         .show_inside(ui, |ui| {
+            let strip_rect = ui.max_rect();
+            let mut occupied: Vec<Rect> = Vec::new();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                let active_key = controller.active_profile_key();
+                let profile_names: std::collections::HashMap<String, String> = controller
+                    .profiles
+                    .list()
+                    .iter()
+                    .map(|p| (p.id.to_string(), p.name.clone()))
+                    .collect();
+                let profile_colors: std::collections::HashMap<String, Color32> = controller
+                    .profiles
+                    .list()
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.id.to_string(),
+                            crate::containers::color_for_container(
+                                p.color
+                                    .unwrap_or(browser_profile::ContainerColor::Violet),
+                            ),
+                        )
+                    })
+                    .collect();
                 let tabs: Vec<_> = controller
                     .browser
                     .tabs
@@ -67,9 +90,20 @@ pub fn draw_chrome(
                         } else {
                             tab.title.clone()
                         };
+                        let container_name = tab
+                            .profile_id
+                            .as_deref()
+                            .and_then(|id| profile_names.get(id).cloned());
+                        let profile_color = tab
+                            .profile_id
+                            .as_deref()
+                            .and_then(|id| profile_colors.get(id).copied());
                         (
                             tab.id,
                             title,
+                            container_name,
+                            profile_color,
+                            tab.profile_id.as_deref() != active_key.as_deref(),
                             tab.id == controller.browser.active_tab,
                             tab.loading(),
                             matches!(tab.state, browser_core::TabState::Crashed { .. }),
@@ -77,30 +111,53 @@ pub fn draw_chrome(
                     })
                     .collect();
 
-                for (id, title, active, loading, crashed) in tabs {
-                    let chip_title = if crashed {
+                for (id, title, container_name, profile_color, background, active, loading, crashed)
+                    in tabs
+                {
+                    let mut chip_title = if crashed {
                         format!("⚠ {title}")
                     } else {
                         title
                     };
-                    let (resp, close) = widgets::tab_chip(ui, &chip_title, active, loading);
+                    if background {
+                        if let Some(container) = &container_name {
+                            chip_title = format!("{container} · {chip_title}");
+                        }
+                    }
+                    let (resp, close) =
+                        widgets::tab_chip(ui, &chip_title, active, loading, profile_color);
+                    occupied.push(resp.rect);
+                    if let Some(container) = &container_name {
+                        let _ = resp.clone().on_hover_text(format!("Container: {container}"));
+                    }
                     if close {
-                        let _ = controller.browser.switch_tab(id);
-                        controller.close_active_tab(engine);
+                        controller.close_tab(engine, id);
                     } else if resp.clicked() {
                         controller.switch_tab(engine, id);
                     } else if resp.middle_clicked() {
-                        let _ = controller.browser.switch_tab(id);
-                        controller.close_active_tab(engine);
+                        controller.close_tab(engine, id);
                     }
                 }
 
-                if icons::icon_button(ui, Icon::Plus, i18n::t(lang, "new_tab"), true, false)
-                    .clicked()
-                {
+                let plus = icons::icon_button(ui, Icon::Plus, i18n::t(lang, "new_tab"), true, false);
+                occupied.push(plus.rect);
+                if plus.clicked() {
                     controller.new_tab(engine);
                 }
             });
+
+            // Right-click on empty tab-strip space opens the container menu.
+            // Right-clicking a tab is intentionally left to the tab itself and
+            // never opens this menu.
+            let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
+            let secondary = ui.ctx().input(|i| i.pointer.secondary_clicked());
+            if secondary {
+                if let Some(pos) = pointer.filter(|pos| strip_rect.contains(*pos)) {
+                    if !occupied.iter().any(|rect| rect.contains(pos)) {
+                        controller.open_tab_context_menu(pos);
+                    }
+                }
+            }
         });
 
     // Hairline between tabs and toolbar
@@ -204,6 +261,7 @@ pub fn draw_chrome(
                     controller.show_vpn_popover = !controller.show_vpn_popover;
                     controller.show_profile_popover = false;
                     controller.show_main_menu = false;
+                    controller.tab_context_menu = None;
                 }
 
                 if icons::icon_button(ui, Icon::Download, i18n::t(lang, "downloads"), true, false)
@@ -215,7 +273,7 @@ pub fn draw_chrome(
                 if icons::icon_button(
                     ui,
                     Icon::User,
-                    i18n::t(lang, "profiles"),
+                    i18n::t(lang, "containers"),
                     true,
                     controller.show_profile_popover,
                 )
@@ -224,6 +282,7 @@ pub fn draw_chrome(
                     controller.show_profile_popover = !controller.show_profile_popover;
                     controller.show_vpn_popover = false;
                     controller.show_main_menu = false;
+                    controller.tab_context_menu = None;
                 }
 
                 if icons::icon_button(
@@ -238,11 +297,13 @@ pub fn draw_chrome(
                     controller.show_main_menu = !controller.show_main_menu;
                     controller.show_vpn_popover = false;
                     controller.show_profile_popover = false;
+                    controller.tab_context_menu = None;
                 }
             });
         });
 
     // Popovers (anchored near top-right)
+    crate::containers::draw_tab_context_menu(&ctx, controller, engine);
     draw_vpn_popover(&ctx, controller, engine);
     draw_profile_popover(&ctx, controller, engine);
     draw_main_menu(&ctx, controller, engine);
@@ -686,7 +747,8 @@ fn draw_vpn_popover(
             });
             ui.add_space(space::MD);
             ui.label(RichText::new("Connection").size(11.0).color(t.text_tertiary));
-            let status = match controller.vpn_state {
+            let state = controller.vpn.ui_state();
+            let status = match state {
                 VpnUiState::Off => ("● Disconnected", t.text_secondary),
                 VpnUiState::Connecting => ("● Connecting…", t.warning),
                 VpnUiState::On => ("● Protected", t.success),
@@ -694,26 +756,46 @@ fn draw_vpn_popover(
                 VpnUiState::Auto => ("● Auto", t.accent),
             };
             ui.label(RichText::new(status.0).color(status.1));
-            ui.add_space(space::SM);
-            ui.label(RichText::new("Location").size(11.0).color(t.text_tertiary));
-            ui.label("Auto · Best available");
+            if let Some(name) = controller.vpn.active_key_name() {
+                ui.label(RichText::new(name).size(12.0).color(t.text_secondary));
+            }
+            if let Some(status) = &controller.vpn.status {
+                if let Some(server) = &status.server {
+                    ui.label(
+                        RichText::new(format!(
+                            "{server}{}",
+                            status
+                                .latency_ms
+                                .map(|l| format!(" · {l} ms"))
+                                .unwrap_or_default()
+                        ))
+                        .size(11.0)
+                        .color(t.text_tertiary),
+                    );
+                }
+                if let Some(endpoint) = &status.endpoint {
+                    ui.label(RichText::new(endpoint).size(11.0).color(t.text_tertiary));
+                }
+            }
+            if let Some(err) = &controller.vpn.error {
+                ui.label(RichText::new(err).size(11.0).color(t.danger));
+            }
             ui.add_space(space::MD);
             ui.horizontal(|ui| {
-                if widgets::primary_button(
-                    ui,
-                    match controller.vpn_state {
-                        VpnUiState::On | VpnUiState::Auto => "Disconnect",
-                        VpnUiState::Connecting => "Cancel",
-                        _ => "Connect",
-                    },
-                )
-                .clicked()
-                {
-                    controller.vpn_state = match controller.vpn_state {
-                        VpnUiState::Off | VpnUiState::Error => VpnUiState::On,
-                        VpnUiState::Connecting => VpnUiState::Off,
-                        VpnUiState::On | VpnUiState::Auto => VpnUiState::Off,
-                    };
+                if controller.vpn.busy {
+                    ui.label(RichText::new("Working…").size(12.0).color(t.warning));
+                } else if !controller.vpn.runtime_switch_ok && !controller.vpn.is_tun() {
+                    ui.label(
+                        RichText::new("Restart to enable VPN")
+                            .size(12.0)
+                            .color(t.text_tertiary),
+                    );
+                } else if controller.vpn.is_connected() {
+                    if widgets::primary_button(ui, i18n::t(controller.store.settings.language, "vpn_disconnect")).clicked() {
+                        controller.vpn.disconnect();
+                    }
+                } else if widgets::primary_button(ui, i18n::t(controller.store.settings.language, "vpn_connect")).clicked() {
+                    controller.vpn.connect();
                 }
                 if widgets::ghost_button(ui, "Settings").clicked() {
                     controller.show_vpn_popover = false;
@@ -722,11 +804,19 @@ fn draw_vpn_popover(
                 }
             });
             ui.add_space(space::SM);
-            ui.label(
-                RichText::new("UI preview — VPN tunnel not connected yet.")
-                    .size(11.0)
-                    .color(t.text_tertiary),
-            );
+            if controller.vpn.keys.is_empty() {
+                ui.label(
+                    RichText::new("Add a VPN key in Settings to connect.")
+                        .size(11.0)
+                        .color(t.text_tertiary),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("Session: {}", controller.vpn.session_id))
+                        .size(11.0)
+                        .color(t.text_tertiary),
+                );
+            }
         });
 }
 
@@ -739,6 +829,7 @@ fn draw_profile_popover(
         return;
     }
     let t = theme::current();
+    let lang = controller.store.settings.language;
     egui::Window::new("profile_pop")
         .title_bar(false)
         .collapsible(false)
@@ -789,23 +880,24 @@ fn draw_profile_popover(
                         .min_size(egui::vec2(ui.available_width(), 32.0)),
                     )
                     .clicked()
+                    && !is_active
                 {
-                    let _ = controller.profiles.switch(id);
-                    controller.push_status(format!("Switched profile (restart may be needed)"));
+                    match controller.switch_profile_runtime(id, engine) {
+                        Ok(()) => controller.show_profile_popover = false,
+                        Err(err) => controller.push_status(format!("Profile switch failed: {err}")),
+                    }
                 }
             }
             ui.add_space(space::SM);
             ui.separator();
             ui.add_space(space::SM);
-            if ui.button("+ New profile").clicked() {
-                controller.settings_tab = SettingsTab::Profiles;
+            if ui.button(i18n::t(lang, "container_new")).clicked() {
                 controller.show_profile_popover = false;
-                controller.open_settings(engine);
+                controller.begin_new_container(engine);
             }
-            if ui.button("Manage profiles").clicked() {
-                controller.settings_tab = SettingsTab::Profiles;
+            if ui.button(i18n::t(lang, "container_manage")).clicked() {
                 controller.show_profile_popover = false;
-                controller.open_settings(engine);
+                controller.open_container_manager(engine);
             }
         });
 }

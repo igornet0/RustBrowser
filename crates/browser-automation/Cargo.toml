@@ -9,6 +9,7 @@ description = "Headless automation HTTP API (render / evaluate / screenshot) ove
 [dependencies]
 browser-core = { workspace = true }
 browser-ipc = { workspace = true }
+browser-vpn = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 http = "1"
@@ -21,3 +22,4 @@ url = { workspace = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

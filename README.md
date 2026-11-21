@@ -50,6 +50,8 @@ cargo build -p browser-app
 
 First build compiles Servo and takes a long time.
 
+Platform packaging and icons are documented in [docs/PACKAGING.md](docs/PACKAGING.md).
+
 ## Run
 
 ```bash
@@ -82,7 +84,10 @@ Assets live in `assets/`:
 
 | File | Use |
 |------|-----|
-| `logo.png` / `logo-256.png` | Application / window icon |
-| `icon.png` | Splash icon shown while the first page loads |
+| `icon.png` | Embedded application/window icon and splash icon |
+| `icons/windows/app.ico` | Windows PE resource (taskbar/Explorer) |
+| `icons/macos/AppIcon.icns` | macOS `.app` bundle icon (Dock/Cmd+Tab) |
+| `icons/linux/*/app.png` | Linux hicolor icons for the desktop entry |
+| `logo.png` / `logo-256.png` | Source brand artwork |
 
-Source masters: `../logo.png` and `../icon.png` at the monorepo root.
+Platform packaging details: [docs/PACKAGING.md](docs/PACKAGING.md).

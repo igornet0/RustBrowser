@@ -66,7 +66,7 @@ pub fn draw_settings_page(
                         (SettingsTab::Security, Icon::Lock, "security"),
                         (SettingsTab::Network, Icon::Network, "network"),
                         (SettingsTab::Vpn, Icon::Shield, "vpn"),
-                        (SettingsTab::Profiles, Icon::Profile, "profiles"),
+                        (SettingsTab::Profiles, Icon::Profile, "containers"),
                         (SettingsTab::Downloads, Icon::Download, "downloads"),
                         (SettingsTab::Bookmarks, Icon::Bookmark, "bookmarks"),
                         (SettingsTab::History, Icon::History, "history"),
@@ -134,7 +134,7 @@ pub fn draw_settings_page(
                                     }
                                     SettingsTab::Network => draw_network(ui, controller),
                                     SettingsTab::Vpn => draw_vpn(ui, controller),
-                                    SettingsTab::Profiles => draw_profiles(ui, controller),
+                                    SettingsTab::Profiles => draw_profiles(ui, controller, engine),
                                     SettingsTab::Downloads => {
                                         draw_downloads_settings(ui, controller)
                                     }
@@ -181,7 +181,7 @@ fn tab_title(lang: UiLanguage, tab: SettingsTab) -> &'static str {
         SettingsTab::Security => i18n::t(lang, "security"),
         SettingsTab::Network => i18n::t(lang, "network"),
         SettingsTab::Vpn => i18n::t(lang, "vpn"),
-        SettingsTab::Profiles => i18n::t(lang, "profiles"),
+        SettingsTab::Profiles => i18n::t(lang, "containers"),
         SettingsTab::Downloads => i18n::t(lang, "downloads"),
         SettingsTab::Bookmarks => i18n::t(lang, "bookmarks"),
         SettingsTab::History => i18n::t(lang, "history"),
@@ -541,53 +541,757 @@ fn draw_network(ui: &mut egui::Ui, controller: &mut BrowserController) {
 }
 
 fn draw_vpn(ui: &mut egui::Ui, controller: &mut BrowserController) {
-    let t = theme::current();
-    ui.label(
-        RichText::new("VPN integration point — UI only for now.")
-            .color(t.text_secondary),
-    );
-    ui.add_space(space::MD);
-    ui.horizontal(|ui| {
-        if widgets::primary_button(ui, "Connect").clicked() {
-            controller.vpn_state = crate::controller::VpnUiState::On;
-        }
-        if widgets::ghost_button(ui, "Disconnect").clicked() {
-            controller.vpn_state = crate::controller::VpnUiState::Off;
-        }
-    });
-}
+    use crate::vpn::{GroupSort, RuleSort};
+    use browser_vpn::{Action, MatchKind, PolicyMode, VpnMode};
 
-fn draw_profiles(ui: &mut egui::Ui, controller: &mut BrowserController) {
+    let lang = controller.store.settings.language;
     let t = theme::current();
-    let list: Vec<_> = controller
-        .profiles
-        .list()
-        .iter()
-        .map(|p| (p.id, p.name.clone()))
-        .collect();
-    let active = controller.profiles.active().ok().map(|p| p.id);
-    for (id, name) in list {
-        let selected = Some(id) == active;
-        ui.push_id(id, |ui| {
+
+    if controller.vpn.service.is_none() {
+        ui.label(
+            RichText::new(
+                controller
+                    .vpn
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "VPN runtime is not available".into()),
+            )
+            .color(t.danger),
+        );
+        return;
+    }
+
+    let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+    if !dropped.is_empty() {
+        let mut imported = 0usize;
+        let mut policy_imported = false;
+        let mut error = None;
+        for file in dropped {
+            let text = if let Some(path) = file.path.as_deref() {
+                std::fs::read_to_string(path).ok()
+            } else {
+                file.bytes
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+            };
+            let Some(text) = text else {
+                error = Some("could not read dropped file".to_string());
+                continue;
+            };
+            let trimmed = text.trim_start();
+            let is_policy = trimmed.starts_with('{')
+                && (trimmed.contains("\"settings\"") || trimmed.contains("\"rules\""));
+            let result = if is_policy {
+                let source = file
+                    .name
+                    .clone();
+                controller
+                    .vpn
+                    .preview_policy_from_text(&text, source)
+                    .map(|()| {
+                        policy_imported = true;
+                        0
+                    })
+            } else {
+                controller.vpn.import_keys_from_text(&text)
+            };
+            match result {
+                Ok(count) => imported += count,
+                Err(err) => error = Some(err),
+            }
+        }
+        if imported > 0 {
+            controller.push_status(format!("Imported {imported} VPN key(s)"));
+        }
+        if policy_imported {
+            controller.push_status("VPN policy loaded — review and apply");
+        }
+        if let Some(err) = error {
+            controller.vpn.error = Some(err);
+        }
+    }
+
+    // ── Policy preview ──────────────────────────────────────────────────
+    if let Some(preview) = &controller.vpn.policy_preview {
+        egui::Frame::new()
+            .fill(t.surface_raised)
+            .stroke(Stroke::new(1.0_f32, t.accent))
+            .corner_radius(CornerRadius::same(radius::MD as u8))
+            .inner_margin(egui::Margin::same(space::MD as i8))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Policy import preview")
+                        .strong()
+                        .color(t.accent),
+                );
+                ui.label(
+                    RichText::new(format!("Source: {}", preview.source))
+                        .size(11.0)
+                        .color(t.text_tertiary),
+                );
+                ui.label(format!(
+                    "Mode: {} · rules: {} · groups: {} · kill switch: {}",
+                    preview.policy.settings.mode.as_str(),
+                    preview.policy.rules.len(),
+                    preview.policy.groups.len(),
+                    if preview.policy.settings.kill_switch { "on" } else { "off" }
+                ));
+            });
+        ui.add_space(space::SM);
+        ui.horizontal(|ui| {
+            if widgets::primary_button(ui, "Apply imported policy").clicked() {
+                controller.vpn.apply_policy_preview();
+            }
+            if widgets::ghost_button(ui, "Cancel").clicked() {
+                controller.vpn.cancel_policy_preview();
+            }
+        });
+        ui.add_space(space::LG);
+    }
+
+    // ── Status ──────────────────────────────────────────────────────────
+    egui::Frame::new()
+        .fill(t.surface_raised)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(radius::MD as u8))
+        .inner_margin(egui::Margin::same(space::MD as i8))
+        .show(ui, |ui| {
+            let (label, color) = match controller.vpn.ui_state() {
+                crate::controller::VpnUiState::On => ("Connected", t.success),
+                crate::controller::VpnUiState::Connecting => ("Connecting…", t.warning),
+                crate::controller::VpnUiState::Error => ("Error", t.danger),
+                crate::controller::VpnUiState::Auto => ("Auto", t.accent),
+                crate::controller::VpnUiState::Off => ("Disconnected", t.text_secondary),
+            };
             ui.horizontal(|ui| {
-                ui.label(if selected {
-                    format!("●  {name}")
-                } else {
-                    format!("○  {name}")
-                });
-                if !selected && widgets::ghost_button(ui, "Switch").clicked() {
-                    let _ = controller.profiles.switch(id);
+                ui.label(RichText::new(format!("● {label}")).color(color).strong());
+                if let Some(name) = controller.vpn.active_key_name() {
+                    ui.label(RichText::new(format!("· {name}")).color(t.text_secondary));
+                }
+            });
+            ui.label(
+                RichText::new(format!("Session: {}", controller.vpn.session_id))
+                    .size(11.0)
+                    .color(t.text_tertiary),
+            );
+            if let Some(status) = &controller.vpn.status {
+                if let Some(server) = &status.server {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}:{}{}",
+                            server,
+                            "",
+                            status
+                                .latency_ms
+                                .map(|l| format!(" · {l} ms"))
+                                .unwrap_or_default()
+                        ))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                    );
+                }
+                if let Some(endpoint) = &status.endpoint {
+                    ui.label(
+                        RichText::new(endpoint.clone())
+                            .size(11.0)
+                            .color(t.text_tertiary),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "↑ {}  ↓ {}",
+                        human_bytes(status.bytes_sent),
+                        human_bytes(status.bytes_received)
+                    ))
+                    .size(11.0)
+                    .color(t.text_tertiary),
+                );
+            }
+            if let Some(err) = &controller.vpn.error {
+                ui.label(RichText::new(err).size(12.0).color(t.danger));
+            }
+            if !controller.vpn.runtime_switch_ok && !controller.vpn.is_tun() {
+                ui.label(
+                    RichText::new(
+                        "Runtime VPN switching needs the isolated Content Process. \
+                         Add a key and restart once; after that switches apply without restarting the app.",
+                    )
+                    .size(11.0)
+                    .color(t.warning),
+                );
+            }
+            ui.add_space(space::SM);
+            ui.horizontal(|ui| {
+                if controller.vpn.busy {
+                    ui.label(RichText::new("Working…").color(t.warning));
+                } else if !controller.vpn.runtime_switch_ok && !controller.vpn.is_tun() {
+                    ui.label(
+                        RichText::new("Restart required for runtime VPN")
+                            .size(12.0)
+                            .color(t.text_tertiary),
+                    );
+                } else if controller.vpn.is_connected() {
+                    if widgets::primary_button(ui, i18n::t(lang, "vpn_disconnect")).clicked() {
+                        controller.vpn.disconnect();
+                    }
+                    if widgets::ghost_button(ui, i18n::t(lang, "vpn_reconnect")).clicked() {
+                        controller.vpn.disconnect();
+                        controller.vpn.connect();
+                    }
+                } else if widgets::primary_button(ui, i18n::t(lang, "vpn_connect")).clicked() {
+                    controller.vpn.connect();
                 }
             });
         });
-        ui.add_space(4.0);
+
+    // ── Keys ────────────────────────────────────────────────────────────
+    ui.add_space(space::XL);
+    widgets::caption(ui, i18n::t(lang, "vpn_keys"));
+    ui.add_space(space::SM);
+    if controller.vpn.keys.is_empty() {
+        ui.label(
+            RichText::new(i18n::t(lang, "vpn_no_keys"))
+                .size(12.0)
+                .color(t.text_tertiary),
+        );
     }
+    let keys = controller.vpn.keys.clone();
+    let selected_key = controller.vpn.settings.key_id.clone();
+    let mut select_key: Option<String> = None;
+    let mut remove_key: Option<String> = None;
+    for key in &keys {
+        ui.push_id(("vpn_key", &key.id), |ui| {
+            ui.horizontal(|ui| {
+                let selected = selected_key.as_deref() == Some(key.id.as_str());
+                if ui
+                    .radio(selected, format!("{} · {}", key.name, key.protocol))
+                    .clicked()
+                {
+                    select_key = Some(key.id.clone());
+                }
+                ui.label(
+                    RichText::new(format!("{}:{}", key.server, key.port))
+                        .size(11.0)
+                        .color(t.text_tertiary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::ghost_button(ui, i18n::t(lang, "vpn_remove")).clicked() {
+                        remove_key = Some(key.id.clone());
+                    }
+                });
+            });
+        });
+    }
+    if let Some(id) = select_key {
+        controller.vpn.select_key(&id);
+    }
+    if let Some(id) = remove_key {
+        controller.vpn.remove_key(&id);
+    }
+
     ui.add_space(space::MD);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut controller.vpn.key_input)
+                .id_salt("vpn_key_input")
+                .desired_width(360.0)
+                .hint_text("vless://uuid@host:443?…#Name"),
+        );
+        if widgets::primary_button(ui, i18n::t(lang, "vpn_add_key")).clicked() {
+            if let Err(err) = controller.vpn.add_key() {
+                controller.vpn.error = Some(err);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        if widgets::ghost_button(ui, i18n::t(lang, "vpn_import_file")).clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("VPN keys", &["txt", "json"])
+                .pick_file()
+            {
+                match controller.vpn.import_keys_from_file(&path) {
+                    Ok(count) => {
+                        controller.push_status(format!("Imported {count} VPN key(s)"));
+                    }
+                    Err(err) => controller.vpn.error = Some(err),
+                }
+            }
+        }
+        if widgets::ghost_button(ui, i18n::t(lang, "vpn_paste_key")).clicked() {
+            match controller.vpn.import_keys_from_clipboard() {
+                Ok(count) => controller.push_status(format!("Imported {count} VPN key(s)")),
+                Err(err) => controller.vpn.error = Some(err),
+            }
+        }
+        if widgets::ghost_button(ui, i18n::t(lang, "vpn_import_policy")).clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Policy", &["json"])
+                .pick_file()
+            {
+                if let Err(err) = controller.vpn.import_policy_from(&path) {
+                    controller.vpn.error = Some(err);
+                }
+            }
+        }
+        if widgets::ghost_button(ui, i18n::t(lang, "vpn_export_policy")).clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("vpn-policy.json")
+                .add_filter("Policy", &["json"])
+                .save_file()
+            {
+                if let Err(err) = controller.vpn.export_policy_to(&path) {
+                    controller.vpn.error = Some(err);
+                } else {
+                    controller.push_status("VPN policy exported");
+                }
+            }
+        }
+    });
     ui.label(
-        RichText::new("Create additional profiles from the profile manager.")
-            .color(t.text_tertiary)
-            .size(12.0),
+        RichText::new("Tip: drop a .txt/.json key file or a policy JSON anywhere on this panel.")
+            .size(11.0)
+            .color(t.text_tertiary),
     );
+
+    // ── Policy ──────────────────────────────────────────────────────────
+    ui.add_space(space::XL);
+    widgets::caption(ui, i18n::t(lang, "vpn_policy"));
+    ui.add_space(space::SM);
+    ui.horizontal(|ui| {
+        ui.label(i18n::t(lang, "vpn_mode"));
+        let current = controller.vpn.policy.settings.mode;
+        egui::ComboBox::from_id_salt("vpn_mode")
+            .selected_text(match current {
+                PolicyMode::Selective => i18n::t(lang, "vpn_mode_selective"),
+                PolicyMode::Full => i18n::t(lang, "vpn_mode_full"),
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        current == PolicyMode::Selective,
+                        i18n::t(lang, "vpn_mode_selective"),
+                    )
+                    .clicked()
+                {
+                    controller.vpn.set_mode(PolicyMode::Selective);
+                }
+                if ui
+                    .selectable_label(current == PolicyMode::Full, i18n::t(lang, "vpn_mode_full"))
+                    .clicked()
+                {
+                    controller.vpn.set_mode(PolicyMode::Full);
+                }
+            });
+    });
+    let mut kill_switch = controller.vpn.policy.settings.kill_switch;
+    if ui
+        .checkbox(&mut kill_switch, i18n::t(lang, "vpn_kill_switch"))
+        .changed()
+    {
+        controller.vpn.set_kill_switch(kill_switch);
+    }
+    let mut auto_connect = controller.vpn.settings.auto_connect;
+    if ui
+        .checkbox(&mut auto_connect, i18n::t(lang, "vpn_auto_connect"))
+        .changed()
+    {
+        controller.vpn.settings.auto_connect = auto_connect;
+        controller.vpn.persist_settings();
+    }
+
+    ui.add_space(space::MD);
+    ui.horizontal(|ui| {
+        ui.label(i18n::t(lang, "vpn_transport"));
+        let current = controller.vpn.settings.mode;
+        egui::ComboBox::from_id_salt("vpn_transport")
+            .selected_text(match current {
+                VpnMode::Proxy => i18n::t(lang, "vpn_transport_proxy"),
+                VpnMode::Tun => i18n::t(lang, "vpn_transport_tun"),
+            })
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        current == VpnMode::Proxy,
+                        i18n::t(lang, "vpn_transport_proxy"),
+                    )
+                    .clicked()
+                {
+                    controller.vpn.set_tunnel_mode(VpnMode::Proxy);
+                }
+                if ui
+                    .selectable_label(current == VpnMode::Tun, i18n::t(lang, "vpn_transport_tun"))
+                    .clicked()
+                {
+                    controller.vpn.set_tunnel_mode(VpnMode::Tun);
+                }
+            });
+    });
+    if controller.vpn.is_tun() {
+        let tun_ok = controller.vpn.tun_privileges_ok();
+        ui.label(
+            RichText::new(
+                "TUN requires root/SSC privileges and can run only one instance per host. \
+                 It changes OS routes, so the browser content process stays Direct.",
+            )
+            .size(11.0)
+            .color(t.warning),
+        );
+        ui.label(
+            RichText::new(if tun_ok {
+                "TUN privileges: passwordless sudo is available."
+            } else {
+                "TUN privileges are not installed. Run: sudo ssc privileges install"
+            })
+            .size(11.0)
+            .color(if tun_ok { t.success } else { t.danger }),
+        );
+        if !tun_ok {
+            if widgets::ghost_button(ui, "Install TUN privileges…").clicked() {
+                match controller.vpn.install_tun_privileges() {
+                    Ok(()) => controller.push_status("TUN privileges installed"),
+                    Err(err) => controller.vpn.error = Some(err),
+                }
+            }
+        }
+    }
+
+    // ── Groups ──────────────────────────────────────────────────────────
+    ui.add_space(space::LG);
+    widgets::caption(ui, i18n::t(lang, "vpn_groups"));
+    ui.add_space(space::SM);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut controller.vpn.group_query)
+                .id_salt("vpn_group_search")
+                .desired_width(200.0)
+                .hint_text(i18n::t(lang, "vpn_search_groups")),
+        );
+        egui::ComboBox::from_id_salt("vpn_group_sort")
+            .selected_text(match controller.vpn.group_sort {
+                GroupSort::Manual => i18n::t(lang, "vpn_sort_manual"),
+                GroupSort::Name => i18n::t(lang, "vpn_sort_name"),
+                GroupSort::State => i18n::t(lang, "vpn_sort_state"),
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut controller.vpn.group_sort,
+                    GroupSort::Manual,
+                    i18n::t(lang, "vpn_sort_manual"),
+                );
+                ui.selectable_value(
+                    &mut controller.vpn.group_sort,
+                    GroupSort::Name,
+                    i18n::t(lang, "vpn_sort_name"),
+                );
+                ui.selectable_value(
+                    &mut controller.vpn.group_sort,
+                    GroupSort::State,
+                    i18n::t(lang, "vpn_sort_state"),
+                );
+            });
+    });
+    let group_query = controller.vpn.group_query.trim().to_ascii_lowercase();
+    let mut groups: Vec<_> = controller
+        .vpn
+        .policy
+        .groups
+        .iter()
+        .filter(|group| {
+            if group_query.is_empty() {
+                return true;
+            }
+            format!(
+                "{} {}",
+                group.name,
+                if group.enabled { "on enabled" } else { "off disabled" }
+            )
+            .to_ascii_lowercase()
+            .contains(&group_query)
+        })
+        .cloned()
+        .collect();
+    match controller.vpn.group_sort {
+        GroupSort::Manual => {}
+        GroupSort::Name => groups.sort_by(|a, b| a.name.cmp(&b.name)),
+        GroupSort::State => groups.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.name.cmp(&b.name))),
+    }
+    let mut toggle_group: Option<String> = None;
+    let mut remove_group: Option<String> = None;
+    if groups.is_empty() {
+        ui.label(
+            RichText::new(i18n::t(lang, "vpn_no_groups"))
+                .size(12.0)
+                .color(t.text_tertiary),
+        );
+    }
+    for group in &groups {
+        ui.push_id(("vpn_group", &group.id), |ui| {
+            ui.horizontal(|ui| {
+                let mut enabled = group.enabled;
+                if ui.checkbox(&mut enabled, &group.name).changed() {
+                    toggle_group = Some(group.id.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::ghost_button(ui, i18n::t(lang, "vpn_remove")).clicked() {
+                        remove_group = Some(group.id.clone());
+                    }
+                });
+            });
+        });
+    }
+    if let Some(id) = toggle_group {
+        controller.vpn.toggle_group(&id);
+    }
+    if let Some(id) = remove_group {
+        controller.vpn.remove_group(&id);
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut controller.vpn.group_name)
+                .id_salt("vpn_group_name")
+                .desired_width(240.0)
+                .hint_text(i18n::t(lang, "vpn_group_name")),
+        );
+        if widgets::ghost_button(ui, i18n::t(lang, "vpn_add_group")).clicked() {
+            controller.vpn.add_group();
+        }
+    });
+
+    // ── Rules ───────────────────────────────────────────────────────────
+    ui.add_space(space::LG);
+    widgets::caption(ui, i18n::t(lang, "vpn_rules"));
+    ui.add_space(space::SM);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut controller.vpn.rule_query)
+                .id_salt("vpn_rule_search")
+                .desired_width(240.0)
+                .hint_text(i18n::t(lang, "vpn_search_rules")),
+        );
+        egui::ComboBox::from_id_salt("vpn_rule_sort")
+            .selected_text(match controller.vpn.rule_sort {
+                RuleSort::Manual => i18n::t(lang, "vpn_sort_manual"),
+                RuleSort::Value => i18n::t(lang, "vpn_sort_value"),
+                RuleSort::Action => i18n::t(lang, "vpn_sort_action"),
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut controller.vpn.rule_sort,
+                    RuleSort::Manual,
+                    i18n::t(lang, "vpn_sort_manual"),
+                );
+                ui.selectable_value(
+                    &mut controller.vpn.rule_sort,
+                    RuleSort::Value,
+                    i18n::t(lang, "vpn_sort_value"),
+                );
+                ui.selectable_value(
+                    &mut controller.vpn.rule_sort,
+                    RuleSort::Action,
+                    i18n::t(lang, "vpn_sort_action"),
+                );
+            });
+    });
+    let query = controller.vpn.rule_query.trim().to_ascii_lowercase();
+    let mut rules: Vec<_> = controller
+        .vpn
+        .policy
+        .rules
+        .iter()
+        .filter(|rule| {
+            if query.is_empty() {
+                return true;
+            }
+            let group = rule
+                .group_id
+                .as_deref()
+                .and_then(|id| controller.vpn.group_name_for(id))
+                .unwrap_or("");
+            format!(
+                "{} {} {} {} {}",
+                rule.kind.as_str(),
+                rule.value,
+                rule.action.as_str(),
+                group,
+                if rule.enabled { "on" } else { "off" }
+            )
+            .to_ascii_lowercase()
+            .contains(&query)
+        })
+        .cloned()
+        .collect();
+    match controller.vpn.rule_sort {
+        RuleSort::Manual => {}
+        RuleSort::Value => rules.sort_by(|a, b| a.value.cmp(&b.value)),
+        RuleSort::Action => rules.sort_by(|a, b| {
+            a.action
+                .as_str()
+                .cmp(b.action.as_str())
+                .then_with(|| a.value.cmp(&b.value))
+        }),
+    }
+    let mut toggle_rule: Option<String> = None;
+    let mut remove_rule: Option<String> = None;
+    if rules.is_empty() {
+        ui.label(
+            RichText::new(i18n::t(lang, "vpn_no_rules"))
+                .size(12.0)
+                .color(t.text_tertiary),
+        );
+    }
+    for rule in &rules {
+        ui.push_id(("vpn_rule", &rule.id), |ui| {
+            ui.horizontal(|ui| {
+                let mut enabled = rule.enabled;
+                if ui.checkbox(&mut enabled, format!("{}: {}", rule.kind.as_str(), rule.value)).changed() {
+                    toggle_rule = Some(rule.id.clone());
+                }
+                let action = match rule.action {
+                    Action::Direct => i18n::t(lang, "vpn_action_direct"),
+                    Action::Vpn => i18n::t(lang, "vpn_action_vpn"),
+                    Action::Block => i18n::t(lang, "vpn_action_block"),
+                };
+                let group = rule
+                    .group_id
+                    .as_deref()
+                    .and_then(|id| controller.vpn.group_name_for(id))
+                    .map(|name| format!(" · {name}"))
+                    .unwrap_or_default();
+                ui.label(RichText::new(format!("{action}{group}")).size(11.0).color(t.text_tertiary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::ghost_button(ui, i18n::t(lang, "vpn_remove")).clicked() {
+                        remove_rule = Some(rule.id.clone());
+                    }
+                });
+            });
+        });
+    }
+    if let Some(id) = toggle_rule {
+        controller.vpn.toggle_rule(&id);
+    }
+    if let Some(id) = remove_rule {
+        controller.vpn.remove_rule(&id);
+    }
+
+    ui.add_space(space::MD);
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("vpn_rule_kind")
+            .selected_text(controller.vpn.rule_kind.as_str())
+            .show_ui(ui, |ui| {
+                for kind in [MatchKind::Domain, MatchKind::Ip, MatchKind::Cidr, MatchKind::Port] {
+                    ui.selectable_value(&mut controller.vpn.rule_kind, kind, kind.as_str());
+                }
+            });
+        ui.add(
+            egui::TextEdit::singleline(&mut controller.vpn.rule_value)
+                .id_salt("vpn_rule_value")
+                .desired_width(200.0)
+                .hint_text("example.com / 10.0.0.0/8"),
+        );
+        egui::ComboBox::from_id_salt("vpn_rule_action")
+            .selected_text(match controller.vpn.rule_action {
+                Action::Direct => i18n::t(lang, "vpn_action_direct"),
+                Action::Vpn => i18n::t(lang, "vpn_action_vpn"),
+                Action::Block => i18n::t(lang, "vpn_action_block"),
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut controller.vpn.rule_action,
+                    Action::Direct,
+                    i18n::t(lang, "vpn_action_direct"),
+                );
+                ui.selectable_value(
+                    &mut controller.vpn.rule_action,
+                    Action::Vpn,
+                    i18n::t(lang, "vpn_action_vpn"),
+                );
+                ui.selectable_value(
+                    &mut controller.vpn.rule_action,
+                    Action::Block,
+                    i18n::t(lang, "vpn_action_block"),
+                );
+            });
+    });
+    ui.horizontal(|ui| {
+        let selected_group = controller
+            .vpn
+            .rule_group
+            .as_deref()
+            .and_then(|id| controller.vpn.group_name_for(id))
+            .unwrap_or("No group")
+            .to_string();
+        egui::ComboBox::from_id_salt("vpn_rule_group")
+            .selected_text(selected_group)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(controller.vpn.rule_group.is_none(), "No group")
+                    .clicked()
+                {
+                    controller.vpn.rule_group = None;
+                }
+                for group in &groups {
+                    if ui
+                        .selectable_label(
+                            controller.vpn.rule_group.as_deref() == Some(group.id.as_str()),
+                            &group.name,
+                        )
+                        .clicked()
+                    {
+                        controller.vpn.rule_group = Some(group.id.clone());
+                    }
+                }
+            });
+        if widgets::primary_button(ui, i18n::t(lang, "vpn_add_rule")).clicked() {
+            controller.vpn.add_rule();
+        }
+        if widgets::ghost_button(ui, i18n::t(lang, "vpn_apply")).clicked() {
+            controller.vpn.apply_policy();
+        }
+    });
+
+    // ── Diagnostics ─────────────────────────────────────────────────────
+    ui.add_space(space::XL);
+    widgets::caption(ui, i18n::t(lang, "vpn_diagnostics"));
+    ui.add_space(space::SM);
+    if let Some(path) = controller.vpn.singbox_path() {
+        ui.label(RichText::new(format!("sing-box: {path}")).size(11.0).color(t.text_tertiary));
+    }
+    ui.label(
+        RichText::new(format!(
+            "Policy file: {}",
+            controller
+                .vpn
+                .store
+                .as_ref()
+                .map(|s| s.dir().join("policy.json").display().to_string())
+                .unwrap_or_else(|| "—".into())
+        ))
+        .size(11.0)
+        .color(t.text_tertiary),
+    );
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn draw_profiles(
+    ui: &mut egui::Ui,
+    controller: &mut BrowserController,
+    engine: &mut PageBackend,
+) {
+    crate::containers::draw_containers_settings(ui, controller, engine);
 }
 
 fn draw_downloads_settings(ui: &mut egui::Ui, controller: &mut BrowserController) {

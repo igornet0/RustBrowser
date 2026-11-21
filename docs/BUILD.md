@@ -39,7 +39,7 @@ Servo crate `rust-version`: **1.88.0** (satisfied by 1.98.0).
 | HarfBuzz | 11.5.0 (Homebrew) |
 | OpenGL.framework | present |
 | Metal.framework | present |
-| GStreamer.framework | **not installed** (optional; needed only for `media-gstreamer`) |
+| GStreamer | optional, `--features media`: `brew install gstreamer libnice-gstreamer` |
 
 Additional Homebrew packages already present: autoconf, automake, libtool, icu4c, llvm, python@3.12+.
 
@@ -105,7 +105,7 @@ Rationale: matches Servo’s own headed shell; stable path for combining native 
 
 Default features of `servo` 0.5.0: `baked-in-resources`, `bundled_freetype`, `clipboard`, `js_jit`.
 
-Media (`media-gstreamer`) is **optional** and disabled for MVP to avoid GStreamer install. Video/audio playback is limited until GStreamer is installed.
+Media (`media-gstreamer`) is **optional** and disabled for MVP to avoid the GStreamer install. Without it Servo uses `servo-media-dummy`, which reports every media type as unsupported: `<video>`/`<audio>` do not play, `canPlayType()` returns `""`, and Web Audio / WebRTC / `getUserMedia` are stubs.
 
 ## 6. Minimal working combination
 
@@ -126,7 +126,7 @@ Media (`media-gstreamer`) is **optional** and disabled for MVP to avoid GStreame
 2. **Web compatibility incomplete** vs Chromium/Gecko (WPT gaps).
 3. **No dedicated download-manager embedder API** — no Content-Disposition → file-save callback found in public API. Application-level downloads use our own HTTP client; automatic “Save link as…” from engine events is limited.
 4. **Per-tab VPN routing** is application-level (`NetworkPolicy`); Servo networking is direct unless proxy prefs/handlers are configured later.
-5. **media-gstreamer** requires platform GStreamer packages; not enabled in default MVP build.
+5. **media-gstreamer** requires platform GStreamer packages; not enabled in the default build. `browser-engine/media` forwards to `servo/media-gstreamer`, and `browser-app/media` forwards to the engine — see §8.
 
 ## 8. Build & run (this project)
 
@@ -142,9 +142,33 @@ First Servo build is long (full browser engine). Subsequent incremental builds a
 Optional media support:
 
 ```bash
-# Install GStreamer for macOS from Servo build-deps, then:
+# macOS: either Homebrew…
+brew install gstreamer libnice-gstreamer
+# …or Servo's official framework (requires sudo):
+#   https://github.com/servo/servo-build-deps/releases
+#   gstreamer-1.0-*-universal.pkg + gstreamer-1.0-devel-*-universal.pkg
+
 cargo build -p browser-app --features media
+cargo run -p browser-app --features media
 ```
+
+The feature chain is `browser-app/media → browser-engine/media → servo/media-gstreamer`.
+Without `--features media` the dummy backend is compiled in and media playback is unavailable.
+
+On macOS `servo` loads a fixed list of plugin libraries from `<dir of the executable>/lib`
+and exits with status 1 if any is missing (that is where `mach` puts Servo's official
+GStreamer framework). `browser-engine` therefore links the host's plugins into that
+directory at startup (`media_support::prepare_media_platform`, symlinks, idempotent).
+Search order: `RUST_BROWSER_GST_PLUGIN_DIR`, `/opt/homebrew/lib/gstreamer-1.0`,
+`/usr/local/lib/gstreamer-1.0`, the official framework path.
+
+`libnice-gstreamer` is a separate Homebrew formula: without it `libgstnice.dylib` is a
+dangling symlink and the whole backend refuses to initialize. Linux needs no such
+preparation — it uses the normal GStreamer registry.
+
+Known gaps with Homebrew GStreamer: H.264 is decodable via `gstlibav` but
+`canPlayType('video/mp4')` still returns `""` (the registry scanner only reports
+H.264 profiles it can prove), so feature detection on sites may skip MP4.
 
 ## 9. References
 

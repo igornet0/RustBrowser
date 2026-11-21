@@ -42,6 +42,7 @@ pub fn tab_chip(
     title: &str,
     active: bool,
     loading: bool,
+    profile_color: Option<egui::Color32>,
 ) -> (egui::Response, bool /* close */) {
     let t = theme::current();
     let max_w = 168.0_f32;
@@ -76,6 +77,15 @@ pub fn tab_chip(
     };
     ui.painter()
         .rect(rect, radius::LG, fill, stroke, egui::StrokeKind::Inside);
+
+    if let Some(color) = profile_color {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 4.0, rect.top() + 6.0),
+            Vec2::new(3.0, (rect.height() - 12.0).max(1.0)),
+        );
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::same(1), color);
+    }
 
     // Favicon / loading
     let fav = Rect::from_center_size(
@@ -177,7 +187,10 @@ pub fn address_bar(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     let display = display_url(address, focused);
-    let mut edit_buf = if focused {
+    // Built-in pages have no meaningful address: keep the field empty even when
+    // focused, so typing a query does not start after an "about:newtab" prefix.
+    let blank = is_blank_address(address);
+    let mut edit_buf = if focused && !blank {
         address.clone()
     } else {
         display
@@ -194,10 +207,19 @@ pub fn address_bar(
         resp.request_focus();
         *focused_request = false;
     }
-    if resp.changed() || (focused && edit_buf != *address) {
+    if resp.changed() || (focused && !blank && edit_buf != *address) {
         *address = edit_buf;
     }
     resp
+}
+
+/// URLs that the toolbar renders as an empty field (`about:newtab`, `about:home`,
+/// `about:blank`, nothing).
+fn is_blank_address(address: &str) -> bool {
+    matches!(
+        address.trim(),
+        "" | "about:newtab" | "about:home" | "about:blank"
+    )
 }
 
 fn display_url(address: &str, focused: bool) -> String {
@@ -206,10 +228,7 @@ fn display_url(address: &str, focused: bool) -> String {
     }
     let trimmed = address.trim();
     // Keep the toolbar clean on the built-in home page.
-    if matches!(
-        trimmed,
-        "" | "about:newtab" | "about:home" | "about:blank"
-    ) {
+    if is_blank_address(trimmed) {
         return String::new();
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {

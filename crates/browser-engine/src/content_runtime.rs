@@ -4,7 +4,7 @@
 //! or UI. Browser Process is the source of truth for session/tabs.
 
 use crate::events::EngineViewId;
-use crate::identity::build_preferences;
+use crate::identity::build_preferences_with_proxy;
 use browser_core::{is_private_network_url, BrowserError, BrowserResult, TabId};
 use crate::ipc_keymap::{self, parse_ipc_key};
 use browser_ipc::{
@@ -34,11 +34,15 @@ use url::Url;
 use winit::dpi::PhysicalSize;
 
 /// Content process behaviour switches (from `browser-app` CLI flags).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ContentOptions {
     /// Headless automation (`--automation-content`): no periodic frames over IPC
     /// and no requests to localhost / private networks.
     pub automation: bool,
+    /// Local HTTP proxy for all Servo networking (`http://127.0.0.1:PORT`).
+    /// Servo reads this while creating its network client, so it is only
+    /// effective when supplied at content-process startup.
+    pub proxy_url: Option<String>,
 }
 
 struct WakeFlag(Arc<AtomicBool>);
@@ -218,7 +222,17 @@ impl ContentRuntime {
         }
 
         let wake = Arc::new(AtomicBool::new(false));
-        let preferences = build_preferences(None);
+        let preferences =
+            build_preferences_with_proxy(None, options.proxy_url.as_deref());
+        info!(
+            proxy_arg = ?options.proxy_url,
+            http_proxy = %preferences.network_http_proxy_uri,
+            https_proxy = %preferences.network_https_proxy_uri,
+            no_proxy = %preferences.network_http_no_proxy,
+            "content network preferences"
+        );
+        // Media (GStreamer) must be prepared before the first Servo instance.
+        crate::media_support::prepare_media_platform();
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(preferences)

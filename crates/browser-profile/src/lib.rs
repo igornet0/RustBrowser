@@ -13,6 +13,7 @@ mod profile;
 mod session;
 mod settings;
 mod store;
+mod window_lock;
 
 pub use bookmarks::{Bookmark, BookmarkFolder, BookmarkId, BookmarkStore};
 pub use detect::{discover_browsers, import_from_detected, BrowserKind, DetectedBrowser};
@@ -25,10 +26,13 @@ pub use passwords::{
 };
 pub use paths::ProfilePaths;
 pub use permissions::{PermissionDecision, PermissionKind, PermissionManager, PermissionRecord};
-pub use profile::{BrowserProfile, ProfileId, ProfileManager};
+pub use profile::{
+    BrowserProfile, ContainerColor, ProfileIcon, ProfileId, ProfileManager, StorageMode,
+};
 pub use session::{atomic_write_json, SessionState, SessionStore, SessionTab, WindowState};
 pub use settings::{
     apply_local_host_overrides, format_hosts_file, sync_local_hosts_file, ColorScheme,
     LocalHostEntry, NetworkMode, Settings, StartupBehavior, Theme, UiLanguage,
 };
 pub use store::ProfileStore;
+pub use window_lock::ProfileLock;

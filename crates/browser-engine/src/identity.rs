@@ -5,6 +5,7 @@
 //! We present as a mainstream desktop Firefox build so Accept / UA negotiation
 //! matches what sites expect from a real browser.
 
+use browser_core::FAIL_CLOSED_PROXY_URI;
 use servo::{Preferences, UserAgentPlatform};
 
 /// Firefox ESR-aligned major version — keep in sync with Servo's Gecko claim.
@@ -19,6 +20,18 @@ const FIREFOX_MAJOR: &str = "140";
 /// here. Anything still marked experimental in Servo (Service Workers, WebGPU,
 /// WebRTC) stays off — it is the usual source of wedged pages.
 pub fn build_preferences(locale_override: Option<&str>) -> Preferences {
+    build_preferences_with_proxy(locale_override, None)
+}
+
+/// Build Servo preferences, optionally routing HTTP(S) through a local proxy.
+///
+/// Servo reads proxy prefs while constructing its network client, so this must
+/// be decided before `ServoBuilder::build()`. Changing it later requires a new
+/// content process.
+pub fn build_preferences_with_proxy(
+    locale_override: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Preferences {
     let mut preferences = Preferences::default();
     preferences.user_agent = desktop_user_agent();
     if let Some(locale) = locale_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -51,6 +64,18 @@ pub fn build_preferences(locale_override: Option<&str>) -> Preferences {
     preferences.network_max_content_length = 128 * 1024 * 1024;
     // Keep a usable Back history (Servo defaults to 20 entries).
     preferences.session_history_max_length = 100;
+
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
+        preferences.network_http_proxy_uri = proxy.to_string();
+        preferences.network_https_proxy_uri = proxy.to_string();
+        if proxy == FAIL_CLOSED_PROXY_URI {
+            // This session is blocked. Do not exclude localhost/loopback from
+            // the (dead) proxy, or local targets would escape in Direct mode.
+            preferences.network_http_no_proxy.clear();
+        } else if preferences.network_http_no_proxy.trim().is_empty() {
+            preferences.network_http_no_proxy = "localhost,127.0.0.1,::1".into();
+        }
+    }
 
     preferences
 }
@@ -88,5 +113,33 @@ pub fn desktop_user_agent() -> String {
                 "Mozilla/5.0 (X11; Linux x86_64; rv:{FIREFOX_MAJOR}.0) Gecko/20100101 Firefox/{FIREFOX_MAJOR}.0"
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_preferences_apply_to_http_and_https() {
+        let prefs = build_preferences_with_proxy(None, Some("http://127.0.0.1:19001"));
+        assert_eq!(prefs.network_http_proxy_uri, "http://127.0.0.1:19001");
+        assert_eq!(prefs.network_https_proxy_uri, "http://127.0.0.1:19001");
+        assert!(prefs.network_http_no_proxy.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn empty_proxy_keeps_direct() {
+        let prefs = build_preferences_with_proxy(None, Some("   "));
+        assert!(prefs.network_http_proxy_uri.is_empty());
+        assert!(prefs.network_https_proxy_uri.is_empty());
+    }
+
+    #[test]
+    fn fail_closed_proxy_does_not_exempt_loopback() {
+        let prefs = build_preferences_with_proxy(None, Some(FAIL_CLOSED_PROXY_URI));
+        assert_eq!(prefs.network_http_proxy_uri, FAIL_CLOSED_PROXY_URI);
+        assert_eq!(prefs.network_https_proxy_uri, FAIL_CLOSED_PROXY_URI);
+        assert!(prefs.network_http_no_proxy.is_empty());
     }
 }

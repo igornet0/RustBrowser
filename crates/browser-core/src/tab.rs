@@ -69,6 +69,9 @@ pub struct Tab {
     pub state: TabState,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// Owning browser profile (desktop multi-profile tabs). `None` = default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     /// Last crash reason (kept after recover for UI history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_crash_reason: Option<String>,
@@ -83,6 +86,7 @@ impl Tab {
             state: TabState::Creating,
             can_go_back: false,
             can_go_forward: false,
+            profile_id: None,
             last_crash_reason: None,
         }
     }
@@ -96,6 +100,7 @@ impl Tab {
             state: TabState::Loading,
             can_go_back: false,
             can_go_forward: false,
+            profile_id: None,
             last_crash_reason: None,
         }
     }

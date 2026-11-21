@@ -6,7 +6,7 @@
 
 use browser_core::{BrowserError, BrowserResult, ProxyConfig, Route};
 use crate::events::{EngineEvent, EngineViewId};
-use crate::identity::build_preferences;
+use crate::identity::build_preferences_with_proxy;
 use crate::keyutils::keyboard_event_from_winit;
 use crate::traits::BrowserEngine;
 use euclid::Scale;
@@ -43,6 +43,8 @@ pub struct ServoEngineConfig<'a> {
     pub host_file: Option<std::path::PathBuf>,
     /// BCP-47 locale for `Accept-Language` (e.g. `ru-RU`). Empty / None → system locale.
     pub locale: Option<String>,
+    /// Local HTTP proxy applied before Servo creates its network client.
+    pub proxy_url: Option<String>,
 }
 
 struct ViewState {
@@ -173,7 +175,8 @@ impl ServoEngine {
             }
         }
 
-        let preferences = build_preferences(config.locale.as_deref());
+        let preferences =
+            build_preferences_with_proxy(config.locale.as_deref(), config.proxy_url.as_deref());
         let locale_label = if preferences.intl_locale_override.is_empty() {
             "(system)".to_string()
         } else {
@@ -185,6 +188,8 @@ impl ServoEngine {
             "network identity configured"
         );
 
+        // Media (GStreamer) must be prepared before the first Servo instance.
+        crate::media_support::prepare_media_platform();
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(preferences)

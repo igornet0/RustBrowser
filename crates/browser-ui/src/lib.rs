@@ -5,13 +5,16 @@ mod branding;
 mod browser_icons;
 mod chrome;
 mod command_palette;
+mod containers;
 mod controller;
 mod i18n;
 mod icons;
 mod page_backend;
 mod settings_panel;
+mod session_lru;
 mod splash;
 mod theme;
+mod vpn;
 mod waker;
 mod widgets;
 

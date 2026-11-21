@@ -52,6 +52,11 @@ pub struct LaunchOptions {
     /// profile's own, e.g. an automation server's `<data>/content` so a captcha solved
     /// here is remembered by the headless browser.
     pub content_dir: Option<PathBuf>,
+    /// Local HTTP proxy passed to the content process at startup
+    /// (`--content-proxy-url`). Used for VPN session routing.
+    pub content_proxy: Option<String>,
+    /// Profile id or display name (`--profile`). Opens a parallel session.
+    pub profile: Option<String>,
 }
 
 enum App {
@@ -59,6 +64,7 @@ enum App {
         waker: Waker,
         controller: Option<BrowserController>,
         content_dir: Option<PathBuf>,
+        content_proxy: Option<String>,
     },
     Running(Box<Running>),
 }
@@ -74,7 +80,8 @@ pub fn run_with(options: LaunchOptions) -> browser_core::BrowserResult<()> {
     info!(content_isolation = oop, "browser startup");
 
     let profiles_root = ProfileManager::default_root();
-    let mut controller = BrowserController::bootstrap(profiles_root)?;
+    let mut controller =
+        BrowserController::bootstrap_with_profile(profiles_root, options.profile)?;
     if let Some(url) = options.open_url {
         controller.open_startup_url(url);
     }
@@ -87,6 +94,7 @@ pub fn run_with(options: LaunchOptions) -> browser_core::BrowserResult<()> {
         waker,
         controller: Some(controller),
         content_dir: options.content_dir,
+        content_proxy: options.content_proxy,
     };
     event_loop
         .run_app(&mut app)
@@ -100,6 +108,7 @@ impl ApplicationHandler<WakerEvent> for App {
             waker,
             controller,
             content_dir,
+            content_proxy,
         } = self
         else {
             return;
@@ -111,7 +120,7 @@ impl ApplicationHandler<WakerEvent> for App {
         let mut attrs = Window::default_attributes()
             .with_title("Rust Browser")
             .with_inner_size(LogicalSize::new(1280.0, 800.0));
-        if let Some(icon) = branding::app_window_icon() {
+        if let Some(icon) = branding::application_window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
 
@@ -146,7 +155,21 @@ impl ApplicationHandler<WakerEvent> for App {
         let scale = window.scale_factor();
         let size = window.inner_size();
 
-        let mut engine = if browser_core::content_isolation_enabled() {
+        // Decide the Content Process proxy before Servo starts: proxy
+        // preferences are read once when the network client is created.
+        let mut startup_proxy = content_proxy.clone();
+        if startup_proxy.is_none() {
+            startup_proxy = controller.vpn_startup_proxy();
+        } else {
+            controller.vpn.applied_proxy = startup_proxy.clone();
+        }
+
+        let use_isolated = browser_core::content_isolation_enabled()
+            || !controller.vpn.keys.is_empty()
+            || controller.vpn.intent
+            || startup_proxy.is_some();
+
+        let mut engine = if use_isolated {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rust-browser"));
             let content_dir = content_dir
                 .clone()
@@ -155,6 +178,11 @@ impl ApplicationHandler<WakerEvent> for App {
             // paths under Application Support are too long — use /tmp instead.
             let socket_dir = short_ipc_socket_dir();
             let host_file = host_file_for_engine(&controller);
+            let mut content_args = Vec::new();
+            if let Some(proxy) = startup_proxy.as_deref().filter(|p| !p.trim().is_empty()) {
+                content_args.push("--content-proxy-url".to_string());
+                content_args.push(proxy.to_string());
+            }
             match PageBackend::start_isolated(
                 display_handle,
                 window_handle,
@@ -163,6 +191,10 @@ impl ApplicationHandler<WakerEvent> for App {
                 socket_dir,
                 exe,
                 host_file,
+                content_args,
+                controller
+                    .active_profile_key()
+                    .unwrap_or_else(|| "default".into()),
             ) {
                 Ok(backend) => backend,
                 Err(err) => {
@@ -190,6 +222,7 @@ impl ApplicationHandler<WakerEvent> for App {
                 config_dir: Some(storage_dir),
                 host_file: host_file_for_engine(&controller),
                 locale: Some(controller.store.settings.language.locale_tag().to_string()),
+                proxy_url: startup_proxy.clone(),
             }) {
                 Ok(b) => b,
                 Err(err) => {
@@ -273,6 +306,9 @@ impl ApplicationHandler<WakerEvent> for App {
         }
         state.watchdog.beat();
         state.controller.tick_recoveries(&mut state.engine);
+        if state.controller.poll_vpn(&mut state.engine) {
+            state.window.request_redraw();
+        }
         // Isolated path: poll IPC even when the Servo waker is absent.
         if state.engine.is_isolated() {
             let events = state.engine.poll_events();
@@ -281,23 +317,16 @@ impl ApplicationHandler<WakerEvent> for App {
                 state.window.request_redraw();
             }
         }
-        if state.engine.take_needs_restore() {
-            for tab in state.controller.browser.tabs.clone() {
-                let url = tab.url.clone().filter(|u| !is_chrome_ui_url(Some(u)));
-                let _ = state
-                    .engine
-                    .create_view(browser_engine::EngineViewId(tab.id), url.clone());
-                let zoom = state.controller.zoom_for(tab.id);
-                state
-                    .engine
-                    .set_view_zoom(browser_engine::EngineViewId(tab.id), zoom);
-                if let Some(url) = url {
-                    let _ = state
-                        .engine
-                        .navigate(browser_engine::EngineViewId(tab.id), url);
-                }
+        let restore = state.engine.take_restore_sessions();
+        if !restore.is_empty() {
+            for key in &restore {
+                state.engine.forget_session_views(key);
             }
-            state.controller.push_status("Content process restored tabs");
+            state.controller.sync_engine_views(&mut state.engine);
+            state
+                .controller
+                .push_status("Content process restored tabs");
+            state.window.request_redraw();
         }
         if state.last_checkpoint.elapsed() >= Duration::from_secs(5) {
             let size = state.window.inner_size();
@@ -313,7 +342,11 @@ impl ApplicationHandler<WakerEvent> for App {
             state.controller.flush_session_checkpoint();
             state.last_checkpoint = Instant::now();
         }
-        if let Some(at) = state.next_repaint_at {
+        if state.controller.vpn.busy {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(50),
+            ));
+        } else if let Some(at) = state.next_repaint_at {
             if Instant::now() >= at {
                 state.next_repaint_at = None;
                 state.window.request_redraw();
@@ -754,6 +787,7 @@ fn chrome_ui_blocks_page(state: &Running) -> bool {
         || state.controller.show_vpn_popover
         || state.controller.show_profile_popover
         || state.controller.show_main_menu
+        || state.controller.tab_context_menu.is_some()
         || state.controller.show_history
         || state.controller.show_bookmarks
         || state.controller.show_downloads

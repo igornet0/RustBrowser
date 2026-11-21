@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use browser_core::is_private_network_url;
 use browser_ipc::{validate_cookies, CookieInfo, MAX_SCRIPT_LENGTH};
+use browser_vpn::{PolicyMode, PolicySnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -24,6 +25,9 @@ pub const MAX_HTML_CHARS: usize = 5_000_000;
 #[derive(Debug, Clone, Deserialize)]
 pub struct RenderRequest {
     pub url: String,
+    /// Automation session id; defaults to `default`.
+    #[serde(default)]
+    pub session: Option<String>,
     /// CSS selector to wait for before taking the snapshot.
     #[serde(default)]
     pub wait_for: Option<String>,
@@ -271,10 +275,58 @@ pub const DEFAULT_LOGIN_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 pub const MAX_LOGIN_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 const MAX_PAGE_FETCH_RESPONSE_CHARS: usize = 2 * 1024 * 1024;
 
+/// VPN settings for one automation session.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionVpnRequest {
+    /// Key id or display name from the browser VPN key store.
+    pub key: String,
+    /// `selective` (default) or `full`; ignored when `policy` is provided.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Full isolated policy override.
+    #[serde(default)]
+    pub policy: Option<PolicySnapshot>,
+}
+
+/// Validated, ready-to-use session VPN config.
+#[derive(Debug, Clone)]
+pub struct SessionVpnConfig {
+    pub key: String,
+    pub policy: PolicySnapshot,
+}
+
+impl SessionVpnRequest {
+    fn validate(self) -> Result<SessionVpnConfig, RenderError> {
+        let key = self.key.trim().to_string();
+        if key.is_empty() {
+            return Err(RenderError::BadRequest("vpn.key must not be empty".into()));
+        }
+        let policy = match self.policy {
+            Some(policy) => policy,
+            None => {
+                let mode = match self.mode.as_deref() {
+                    None => PolicyMode::Selective,
+                    Some(raw) => PolicyMode::parse(raw).ok_or_else(|| {
+                        RenderError::BadRequest(format!(
+                            "vpn.mode must be selective or full, got {raw}"
+                        ))
+                    })?,
+                };
+                browser_vpn::policy_with_mode(mode)
+            }
+        };
+        Ok(SessionVpnConfig { key, policy })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateSessionRequest {
     #[serde(default)]
     pub id: Option<String>,
+    /// Optional per-session VPN. Different sessions may use different keys and
+    /// policies; each gets its own loopback proxy and sing-box process.
+    #[serde(default)]
+    pub vpn: Option<SessionVpnRequest>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,14 +453,19 @@ pub struct PageFetchResponse {
 }
 
 impl CreateSessionRequest {
-    pub fn validate(self) -> Result<String, RenderError> {
-        match self.id {
-            None => Ok(DEFAULT_SESSION_ID.to_string()),
+    pub fn validate(self) -> Result<(String, Option<SessionVpnConfig>), RenderError> {
+        let id = match self.id {
+            None => DEFAULT_SESSION_ID.to_string(),
             Some(id) => {
                 validate_session_id(&id)?;
-                Ok(id)
+                id
             }
-        }
+        };
+        let vpn = match self.vpn {
+            Some(vpn) => Some(vpn.validate()?),
+            None => None,
+        };
+        Ok((id, vpn))
     }
 }
 
@@ -695,6 +752,7 @@ mod tests {
     fn req(url: &str) -> RenderRequest {
         RenderRequest {
             url: url.into(),
+            session: None,
             wait_for: None,
             wait_ms: None,
             timeout_ms: None,
@@ -770,6 +828,34 @@ mod tests {
         assert!(validate_session_id("").is_err());
         assert!(validate_session_id("../etc").is_err());
         assert!(validate_session_id(&"x".repeat(MAX_SESSION_ID_LENGTH + 1)).is_err());
+    }
+
+    #[test]
+    fn validates_session_vpn_request() {
+        let ok = SessionVpnRequest {
+            key: "work".into(),
+            mode: Some("full".into()),
+            policy: None,
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(ok.key, "work");
+        assert_eq!(ok.policy.settings.mode, PolicyMode::Full);
+
+        assert!(SessionVpnRequest {
+            key: "  ".into(),
+            mode: None,
+            policy: None,
+        }
+        .validate()
+        .is_err());
+        assert!(SessionVpnRequest {
+            key: "work".into(),
+            mode: Some("sideways".into()),
+            policy: None,
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

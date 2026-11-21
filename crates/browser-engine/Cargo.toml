@@ -8,7 +8,8 @@ description = "Browser engine abstraction and Servo backend"
 
 [features]
 default = []
-media = []
+# Opt-in media playback via GStreamer (requires GStreamer installed; see docs/BUILD.md).
+media = ["servo/media-gstreamer"]
 
 [dependencies]
 browser-core = { workspace = true }

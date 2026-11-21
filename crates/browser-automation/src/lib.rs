@@ -26,17 +26,26 @@
 mod actor;
 mod api;
 mod deepseek;
+mod plugins;
 mod sessions;
 
 pub use actor::{Actor, Command, ContentDriver, DeepSeekReply};
 pub use api::{
     CookieListResponse, CookieQuery, CreateSessionRequest, Health, HttpRequestSpec, HttpResult,
     LoginOpenRequest, LoginOpenResponse, PageFetchRequest, PageFetchResponse, RenderError,
-    RenderJob, RenderRequest, RenderResponse, SessionSummary, SetCookiesRequest, DEFAULT_SESSION_ID,
+    RenderJob, RenderRequest, RenderResponse, SessionSummary, SessionVpnConfig, SessionVpnRequest,
+    SetCookiesRequest, DEFAULT_SESSION_ID,
 };
 pub use deepseek::{
     DeepSeekChatRequest, DeepSeekChatSummary, DeepSeekChatsQuery, DeepSeekCreateChatRequest,
     DeepSeekDeleteChatsRequest, DeepSeekJob, DeepSeekMessage, DeepSeekRenameChatRequest,
+};
+pub use plugins::media::{
+    parse_media_items, DownloadFormat, MediaDownloadRequest, MediaDownloadResult, MediaItem,
+    MediaKind, MediaScanRequest, MediaScanResponse, ValidatedMediaDownload,
+};
+pub use plugins::{
+    PluginCapability, PluginEnabledRequest, PluginManifest, PluginRegistry, MEDIA_PLUGIN_ID,
 };
 pub use sessions::{SessionEntry, SessionRegistry, SessionSpawner, SessionSpec};
 
@@ -47,6 +56,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use browser_ipc::CookieInfo;
+use browser_vpn::BrowserVpnService;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -56,6 +66,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{error, info};
+use tracing::warn;
 use url::Url;
 
 use api::{
@@ -105,6 +116,8 @@ impl AutomationConfig {
 
 struct AppState {
     sessions: Arc<SessionRegistry>,
+    plugins: Arc<PluginRegistry>,
+    data_dir: PathBuf,
     token: Option<String>,
 }
 
@@ -116,7 +129,17 @@ pub fn run(config: AutomationConfig) -> Result<(), String> {
             config.addr
         ));
     }
-    let sessions = Arc::new(SessionRegistry::new(config.session_spec()));
+    let vpn = match BrowserVpnService::open_at(config.data_dir.join("vpn")) {
+        Ok(vpn) => Some(Arc::new(vpn)),
+        Err(err) => {
+            warn!(%err, "VPN service disabled: could not open browser VPN store");
+            None
+        }
+    };
+    let sessions = match vpn {
+        Some(vpn) => Arc::new(SessionRegistry::with_vpn(config.session_spec(), vpn)),
+        None => Arc::new(SessionRegistry::new(config.session_spec())),
+    };
     // Fail fast on a broken install, like the single-session server did.
     sessions.ensure_blocking(DEFAULT_SESSION_ID)?;
 
@@ -124,7 +147,16 @@ pub fn run(config: AutomationConfig) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
-    let app = router(Arc::clone(&sessions), config.token.clone());
+    let plugins = Arc::new(
+        PluginRegistry::open(&config.data_dir.join("plugins"))
+            .map_err(|e| format!("plugins: {e}"))?,
+    );
+    let app = router(
+        Arc::clone(&sessions),
+        plugins,
+        config.data_dir.clone(),
+        config.token.clone(),
+    );
     let parent_gone = config.exit_on_stdin_eof.then(watch_stdin_eof);
     let served = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(config.addr)
@@ -171,7 +203,12 @@ fn watch_stdin_eof() -> oneshot::Receiver<()> {
 }
 
 /// HTTP routes; commands go to per-session actor threads.
-pub fn router(sessions: Arc<SessionRegistry>, token: Option<String>) -> Router {
+pub fn router(
+    sessions: Arc<SessionRegistry>,
+    plugins: Arc<PluginRegistry>,
+    data_dir: PathBuf,
+    token: Option<String>,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/render", post(render))
@@ -200,7 +237,20 @@ pub fn router(sessions: Arc<SessionRegistry>, token: Option<String>) -> Router {
             "/sessions/{id}/deepseek/chats/{chat_id}/rename",
             post(deepseek_rename_chat),
         )
-        .with_state(Arc::new(AppState { sessions, token }))
+        .route("/plugins", get(list_plugins).post(install_plugin))
+        .route("/plugins/{id}", axum::routing::delete(delete_plugin))
+        .route("/plugins/{id}/enabled", post(set_plugin_enabled))
+        .route("/vpn/keys", get(list_vpn_keys).post(add_vpn_key))
+        .route("/vpn/keys/{id}", axum::routing::delete(delete_vpn_key))
+        .route("/vpn/sessions", get(list_vpn_sessions))
+        .route("/sessions/{id}/media/scan", post(media_scan))
+        .route("/sessions/{id}/media/download", post(media_download))
+        .with_state(Arc::new(AppState {
+            sessions,
+            plugins,
+            data_dir,
+            token,
+        }))
 }
 
 fn authorized(headers: &HeaderMap, token: &Option<String>) -> bool {
@@ -261,11 +311,18 @@ async fn render(
     if !authorized(&headers, &state.token) {
         return error_response(401, "missing or invalid bearer token".into());
     }
+    let session = request
+        .session
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SESSION_ID.to_string());
+    if let Err(e) = validate_session_id(&session) {
+        return error_response(e.status(), e.message());
+    }
     let job = match request.validate() {
         Ok(job) => job,
         Err(e) => return error_response(e.status(), e.message()),
     };
-    let tx = match session_tx(&state, DEFAULT_SESSION_ID).await {
+    let tx = match session_tx(&state, &session).await {
         Ok(tx) => tx,
         Err(resp) => return resp,
     };
@@ -292,6 +349,77 @@ async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     Json(json!({ "sessions": state.sessions.list() })).into_response()
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct AddVpnKeyRequest {
+    uri: String,
+}
+
+async fn list_vpn_keys(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid bearer token".into());
+    }
+    let Some(vpn) = state.sessions.vpn().cloned() else {
+        return error_response(503, "VPN service is disabled".into());
+    };
+    match tokio::task::spawn_blocking(move || vpn.keys().list()).await {
+        Ok(Ok(keys)) => Json(json!({ "keys": keys })).into_response(),
+        Ok(Err(e)) => error_response(500, e),
+        Err(e) => error_response(500, format!("vpn keys task: {e}")),
+    }
+}
+
+async fn add_vpn_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AddVpnKeyRequest>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid bearer token".into());
+    }
+    let Some(vpn) = state.sessions.vpn().cloned() else {
+        return error_response(503, "VPN service is disabled".into());
+    };
+    let uri = body.uri;
+    match tokio::task::spawn_blocking(move || vpn.keys().add_uri(&uri)).await {
+        Ok(Ok(key)) => Json(json!({ "key": key })).into_response(),
+        Ok(Err(e)) => error_response(400, e),
+        Err(e) => error_response(500, format!("vpn key task: {e}")),
+    }
+}
+
+async fn delete_vpn_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid bearer token".into());
+    }
+    let Some(vpn) = state.sessions.vpn().cloned() else {
+        return error_response(503, "VPN service is disabled".into());
+    };
+    let removed = id.clone();
+    match tokio::task::spawn_blocking(move || vpn.keys().remove(&id)).await {
+        Ok(Ok(())) => Json(json!({ "removed": removed })).into_response(),
+        Ok(Err(e)) => error_response(404, e),
+        Err(e) => error_response(500, format!("vpn key task: {e}")),
+    }
+}
+
+async fn list_vpn_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid bearer token".into());
+    }
+    let Some(vpn) = state.sessions.vpn().cloned() else {
+        return error_response(503, "VPN service is disabled".into());
+    };
+    match tokio::task::spawn_blocking(move || vpn.statuses()).await {
+        Ok(Ok(sessions)) => Json(json!({ "vpn_sessions": sessions })).into_response(),
+        Ok(Err(e)) => error_response(500, e),
+        Err(e) => error_response(500, format!("vpn sessions task: {e}")),
+    }
+}
+
 async fn create_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -300,14 +428,37 @@ async fn create_session(
     if !authorized(&headers, &state.token) {
         return error_response(401, "missing or invalid bearer token".into());
     }
-    let id = match body
+    let (id, vpn) = match body
         .map(|Json(request)| request)
-        .unwrap_or(CreateSessionRequest { id: None })
+        .unwrap_or(CreateSessionRequest {
+            id: None,
+            vpn: None,
+        })
         .validate()
     {
-        Ok(id) => id,
+        Ok(parts) => parts,
         Err(e) => return error_response(e.status(), e.message()),
     };
+
+    // Re-create a live session when its VPN settings change: Servo reads the
+    // proxy pref only at content-process startup.
+    if vpn.is_some() && state.sessions.get(&id).is_some() {
+        let sessions = Arc::clone(&state.sessions);
+        let stop_id = id.clone();
+        match tokio::task::spawn_blocking(move || sessions.stop_blocking(&stop_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return error_response(500, e),
+            Err(e) => return error_response(500, format!("session restart task: {e}")),
+        }
+    }
+    if let Some(vpn) = vpn {
+        if let Err(e) = state.sessions.set_vpn(&id, vpn) {
+            return error_response(400, e);
+        }
+    } else {
+        state.sessions.clear_vpn(&id);
+    }
+
     if let Err(resp) = session_tx(&state, &id).await {
         return resp;
     }
@@ -681,6 +832,129 @@ async fn deepseek_rename_chat(
     }
 }
 
+async fn list_plugins(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid token".into());
+    }
+    Json(json!({ "plugins": state.plugins.list() })).into_response()
+}
+
+async fn install_plugin(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(manifest): Json<PluginManifest>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid token".into());
+    }
+    match state.plugins.install(manifest) {
+        Ok(manifest) => Json(manifest).into_response(),
+        Err(e) => error_response(400, e),
+    }
+}
+
+async fn delete_plugin(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid token".into());
+    }
+    match state.plugins.uninstall(&id) {
+        Ok(()) => Json(json!({ "uninstalled": id })).into_response(),
+        Err(e) => error_response(404, e),
+    }
+}
+
+async fn set_plugin_enabled(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<PluginEnabledRequest>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid token".into());
+    }
+    match state.plugins.set_enabled(&id, request.enabled) {
+        Ok(manifest) => Json(manifest).into_response(),
+        Err(e) => error_response(404, e),
+    }
+}
+
+/// `POST /sessions/{id}/media/scan` — scan a page for downloadable media.
+async fn media_scan(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<MediaScanRequest>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid token".into());
+    }
+    if !state.plugins.is_enabled(MEDIA_PLUGIN_ID) {
+        return error_response(403, "media plugin is disabled".into());
+    }
+    let job = match request.validate() {
+        Ok(job) => job,
+        Err(e) => return error_response(e.status(), e.message()),
+    };
+    let tx = match session_tx(&state, &id).await {
+        Ok(tx) => tx,
+        Err(resp) => return resp,
+    };
+    let budget = job.timeout + RESPONSE_SLACK;
+    let (reply, rx) = oneshot::channel();
+    if tx.send(Command::MediaScan { job, reply }).is_err() {
+        return error_response(503, "session actor is not running".into());
+    }
+    match tokio::time::timeout(budget, rx).await {
+        Ok(Ok(Ok(resp))) => Json(resp).into_response(),
+        Ok(Ok(Err(e))) => error_response(e.status(), e.message()),
+        Ok(Err(_)) => error_response(502, "media scan was dropped".into()),
+        Err(_) => error_response(504, "timeout: media scan did not finish".into()),
+    }
+}
+
+/// `POST /sessions/{id}/media/download` — download a media URL with the
+/// session's cookies into `<automation-data>/downloads/<session>/`.
+async fn media_download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<MediaDownloadRequest>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return error_response(401, "missing or invalid token".into());
+    }
+    if !state.plugins.is_enabled(MEDIA_PLUGIN_ID) {
+        return error_response(403, "media plugin is disabled".into());
+    }
+    let job = match request.validate() {
+        Ok(job) => job,
+        Err(e) => return error_response(e.status(), e.message()),
+    };
+    let tx = match session_tx(&state, &id).await {
+        Ok(tx) => tx,
+        Err(resp) => return resp,
+    };
+    let cookies = match export_cookies(&tx, job.url.clone()).await {
+        Ok(cookies) => cookies,
+        Err(resp) => return resp,
+    };
+    let output_dir = state.data_dir.join("downloads").join(&id);
+    let budget = job.timeout + Duration::from_secs(30);
+    let task = tokio::task::spawn_blocking(move || {
+        plugins::media::download_media(&job, &cookies, &output_dir)
+    });
+    match tokio::time::timeout(budget, task).await {
+        Ok(Ok(Ok(result))) => Json(result).into_response(),
+        Ok(Ok(Err(e))) => error_response(502, format!("download: {e}")),
+        Ok(Err(e)) => error_response(500, format!("download task: {e}")),
+        Err(_) => error_response(504, "timeout: download did not finish".into()),
+    }
+}
+
 async fn export_cookies(
     tx: &mpsc::Sender<Command>,
     url: Url,
@@ -787,7 +1061,7 @@ fn is_textual_content_type(value: &str) -> bool {
 }
 
 /// `Cookie` header for the request URL, filtered by domain/path/secure/expiry.
-fn cookie_header(url: &Url, cookies: &[CookieInfo]) -> String {
+pub(crate) fn cookie_header(url: &Url, cookies: &[CookieInfo]) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -827,7 +1101,7 @@ mod tests {
     struct FakeSpawner;
 
     impl SessionSpawner for FakeSpawner {
-        fn spawn(&self, id: &str) -> Result<SessionEntry, String> {
+        fn spawn(&self, id: &str, _proxy_url: Option<&str>) -> Result<SessionEntry, String> {
             let (tx, rx) = mpsc::channel::<Command>();
             let thread = std::thread::Builder::new()
                 .name(format!("fake-automation-{id}"))
@@ -917,6 +1191,14 @@ mod tests {
                                 };
                                 let _ = reply.send(Ok(result));
                             }
+                            Command::MediaScan { reply, .. } => {
+                                let _ = reply.send(Ok(MediaScanResponse {
+                                    page_url: "https://example.com/".into(),
+                                    final_url: "https://example.com/".into(),
+                                    items: Vec::new(),
+                                    elapsed_ms: 1,
+                                }));
+                            }
                             Command::Shutdown { reply } => {
                                 let _ = reply.send(());
                                 return;
@@ -944,7 +1226,19 @@ mod tests {
             max_queue: 8,
         };
         let registry = SessionRegistry::with_spawner(spec, Arc::new(FakeSpawner));
-        router(Arc::new(registry), token.map(str::to_string))
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let data_dir =
+            std::env::temp_dir().join(format!("rb-test-{}-{nanos}", std::process::id()));
+        let plugins = Arc::new(PluginRegistry::open(&data_dir.join("plugins")).unwrap());
+        router(
+            Arc::new(registry),
+            plugins,
+            data_dir,
+            token.map(str::to_string),
+        )
     }
 
     async fn call(app: Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -1251,6 +1545,57 @@ mod tests {
             },
         ];
         assert_eq!(cookie_header(&url, &cookies), "a=1; secure=2; scoped=5");
+    }
+
+    #[tokio::test]
+    async fn plugins_registry_lists_media_and_toggles() {
+        let app = test_router(None);
+        let (status, json) = call(
+            app.clone(),
+            Request::get("/plugins").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let plugins = json["plugins"].as_array().unwrap();
+        assert!(plugins
+            .iter()
+            .any(|p| p["id"] == "media" && p["enabled"] == true));
+
+        let (status, json) = call(
+            app.clone(),
+            json_req("POST", "/plugins/media/enabled", json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["enabled"], false);
+
+        // A disabled media plugin refuses scans.
+        let (status, _) = call(
+            app,
+            json_req(
+                "POST",
+                "/sessions/default/media/scan",
+                json!({ "url": "https://example.com/" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn media_scan_runs_in_session() {
+        let app = test_router(None);
+        let (status, json) = call(
+            app,
+            json_req(
+                "POST",
+                "/sessions/acc-1/media/scan",
+                json!({ "url": "https://example.com/" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["items"].as_array().unwrap().is_empty());
     }
 
     #[test]

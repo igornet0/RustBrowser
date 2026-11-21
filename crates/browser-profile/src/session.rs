@@ -34,6 +34,9 @@ pub struct SessionTab {
     pub id: TabId,
     pub title: String,
     pub url: Option<Url>,
+    /// Owning browser profile id for mixed-profile windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 impl From<&Tab> for SessionTab {
@@ -42,6 +45,7 @@ impl From<&Tab> for SessionTab {
             id: tab.id,
             title: tab.title.clone(),
             url: tab.url.clone(),
+            profile_id: tab.profile_id.clone(),
         }
     }
 }
@@ -212,6 +216,7 @@ mod tests {
                 id,
                 title: "Example".into(),
                 url: Some(Url::parse("https://example.com").unwrap()),
+                profile_id: None,
             }],
             active_tab: id,
             window: WindowState::default(),

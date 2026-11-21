@@ -9,6 +9,10 @@ use crate::api::{
     RenderResponse,
 };
 use crate::deepseek::{deepseek_poll_script, DeepSeekJob};
+use crate::plugins::media::{
+    media_scan_poll_script, media_scan_setup_script, parse_media_items, MediaScanJob,
+    MediaScanResponse,
+};
 use browser_core::{BrowserResult, TabId};
 use browser_ipc::{ContentToBrowser, CookieInfo, RemoteContentSession, PROTOCOL_VERSION};
 use serde_json::{json, Value};
@@ -93,6 +97,7 @@ pub type RenderReply = oneshot::Sender<Result<RenderResponse, RenderError>>;
 pub type FetchReply = oneshot::Sender<Result<PageFetchResponse, RenderError>>;
 pub type CookiesReply = oneshot::Sender<Result<Vec<CookieInfo>, String>>;
 pub type DeepSeekReply = oneshot::Sender<Result<Value, RenderError>>;
+pub type MediaScanReply = oneshot::Sender<Result<MediaScanResponse, RenderError>>;
 
 pub enum Command {
     Render {
@@ -122,6 +127,11 @@ pub enum Command {
     DeepSeek {
         job: DeepSeekJob,
         reply: DeepSeekReply,
+    },
+    /// Scan a page in a dedicated tab for downloadable media.
+    MediaScan {
+        job: MediaScanJob,
+        reply: MediaScanReply,
     },
     /// Flush state and stop the actor thread.
     Shutdown {
@@ -231,6 +241,61 @@ struct DeepSeekRun {
     retries: u8,
 }
 
+#[derive(Debug)]
+enum MediaStage {
+    Loading,
+    Settling { until: Instant },
+    Setup { pending: Option<(u64, Instant)> },
+    Polling { next_poll: Instant, pending: Option<(u64, Instant)> },
+    Done,
+}
+
+struct MediaScanRun {
+    job: MediaScanJob,
+    reply: Option<MediaScanReply>,
+    tab: TabId,
+    stage: MediaStage,
+    started: Instant,
+    deadline: Instant,
+    load_deadline: Instant,
+    load_complete: bool,
+}
+
+const MEDIA_POLL: Duration = Duration::from_millis(400);
+const MEDIA_SETTLE: Duration = Duration::from_millis(800);
+const MEDIA_URL_STABLE: Duration = Duration::from_millis(600);
+
+fn fail_media(run: &mut MediaScanRun, err: RenderError) {
+    if let Some(reply) = run.reply.take() {
+        warn!(tab = %run.tab, error = %err.message(), "media scan failed");
+        let _ = reply.send(Err(err));
+    }
+    run.stage = MediaStage::Done;
+}
+
+fn media_outcome(
+    run: &MediaScanRun,
+    value: Value,
+    now: Instant,
+) -> Result<MediaScanResponse, RenderError> {
+    if let Some(err) = value.get("error").and_then(Value::as_str) {
+        if !err.is_empty() {
+            return Err(RenderError::Failed(format!("media scan: {err}")));
+        }
+    }
+    let items = parse_media_items(&value).map_err(RenderError::Failed)?;
+    Ok(MediaScanResponse {
+        page_url: run.job.url.to_string(),
+        final_url: value
+            .get("final_url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| run.job.url.to_string()),
+        items,
+        elapsed_ms: now.duration_since(run.started).as_millis() as u64,
+    })
+}
+
 pub struct Actor<D: ContentDriver> {
     driver: D,
     max_tabs: usize,
@@ -253,6 +318,13 @@ pub struct Actor<D: ContentDriver> {
     plugin_loading: bool,
     deepseek: Option<DeepSeekRun>,
     deepseek_queue: VecDeque<(DeepSeekJob, DeepSeekReply)>,
+    /// Dedicated page tab for the media plugin.
+    media_tab: Option<TabId>,
+    media_tab_url: Option<Url>,
+    media_url_changed_at: Instant,
+    media_loading: bool,
+    media: Option<MediaScanRun>,
+    media_queue: VecDeque<(MediaScanJob, MediaScanReply)>,
 }
 
 impl<D: ContentDriver> Actor<D> {
@@ -275,6 +347,12 @@ impl<D: ContentDriver> Actor<D> {
             plugin_loading: false,
             deepseek: None,
             deepseek_queue: VecDeque::new(),
+            media_tab: None,
+            media_tab_url: None,
+            media_url_changed_at: Instant::now(),
+            media_loading: false,
+            media: None,
+            media_queue: VecDeque::new(),
         }
     }
 
@@ -285,6 +363,8 @@ impl<D: ContentDriver> Actor<D> {
             || !self.fetch_queue.is_empty()
             || self.deepseek.is_some()
             || !self.deepseek_queue.is_empty()
+            || self.media.is_some()
+            || !self.media_queue.is_empty()
     }
 
     pub fn stopping(&self) -> bool {
@@ -352,6 +432,14 @@ impl<D: ContentDriver> Actor<D> {
                 self.deepseek_queue.push_back((job, reply));
                 self.start_deepseek(now);
             }
+            Command::MediaScan { job, reply } => {
+                if self.media_queue.len() >= self.max_queue {
+                    let _ = reply.send(Err(RenderError::Busy));
+                    return;
+                }
+                self.media_queue.push_back((job, reply));
+                self.start_media(now);
+            }
             Command::Shutdown { reply } => {
                 self.stopping = true;
                 // Fail in-flight work instead of leaving clients hanging.
@@ -376,6 +464,15 @@ impl<D: ContentDriver> Actor<D> {
                     }
                 }
                 self.deepseek_queue.clear();
+                if let Some(run) = &mut self.media {
+                    run.stage = MediaStage::Done;
+                    if let Some(reply) = run.reply.take() {
+                        let _ = reply.send(Err(RenderError::Failed(
+                            "session is shutting down".into(),
+                        )));
+                    }
+                }
+                self.media_queue.clear();
                 for pending in self.pending_cookies.drain(..) {
                     let _ = pending
                         .reply
@@ -452,6 +549,12 @@ impl<D: ContentDriver> Actor<D> {
                     RenderError::Failed("content process crashed".into()),
                 );
             }
+            self.media_tab = None;
+            self.media_tab_url = None;
+            self.media_loading = false;
+            if let Some(run) = &mut self.media {
+                fail_media(run, RenderError::Failed("content process crashed".into()));
+            }
         }
 
         self.pump_cookies(now);
@@ -475,9 +578,11 @@ impl<D: ContentDriver> Actor<D> {
         }
         self.advance_fetch(now);
         self.advance_deepseek(now);
+        self.advance_media(now);
         self.start_queued(now);
         self.start_fetch(now);
         self.start_deepseek(now);
+        self.start_media(now);
     }
 
     /// Deliver pending cookie replies and time out stale ones.
@@ -582,6 +687,53 @@ impl<D: ContentDriver> Actor<D> {
                 } if *tab_id == plugin_tab => {
                     if let Some(plugin) = &mut self.deepseek {
                         fail_deepseek(plugin, RenderError::Failed(message.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(media_tab) = self.media_tab {
+            match &event {
+                ContentToBrowser::NavigationStarted { tab_id, .. } if *tab_id == media_tab => {
+                    self.media_loading = true;
+                }
+                ContentToBrowser::NavigationFinished { tab_id, .. }
+                | ContentToBrowser::LoadStatusChanged {
+                    tab_id,
+                    loading: false,
+                } if *tab_id == media_tab => {
+                    self.media_loading = false;
+                    if let Some(run) = &mut self.media {
+                        run.load_complete = true;
+                    }
+                }
+                ContentToBrowser::LoadStatusChanged {
+                    tab_id,
+                    loading: true,
+                } if *tab_id == media_tab => {
+                    self.media_loading = true;
+                }
+                ContentToBrowser::UrlChanged { tab_id, url } if *tab_id == media_tab => {
+                    self.media_tab_url = Some(url.clone());
+                    self.media_url_changed_at = now;
+                }
+                ContentToBrowser::TabCrashed { tab_id, reason } if *tab_id == media_tab => {
+                    if let Some(run) = &mut self.media {
+                        fail_media(
+                            run,
+                            RenderError::Failed(format!("tab crashed: {reason}")),
+                        );
+                    }
+                    self.media_tab = None;
+                    self.media_tab_url = None;
+                    self.media_loading = false;
+                }
+                ContentToBrowser::Error {
+                    tab_id: Some(tab_id),
+                    message,
+                } if *tab_id == media_tab => {
+                    if let Some(run) = &mut self.media {
+                        fail_media(run, RenderError::Failed(message.clone()));
                     }
                 }
                 _ => {}
@@ -840,6 +992,241 @@ impl<D: ContentDriver> Actor<D> {
             }
         }
     }
+    /// Start the next queued media scan in the media tab.
+    fn start_media(&mut self, now: Instant) {
+        if self.media.is_some() {
+            return;
+        }
+        let (job, reply) = loop {
+            let Some((job, reply)) = self.media_queue.pop_front() else {
+                return;
+            };
+            if !reply.is_closed() {
+                break (job, reply);
+            }
+        };
+        let desired = job.url.clone();
+        let reuse = self.media_tab.is_some()
+            && self.media_tab_url.as_ref() == Some(&desired)
+            && self.driver.connected();
+        let (tab, stage, load_complete) = if reuse {
+            let tab = self.media_tab.expect("checked above");
+            if self.media_loading {
+                (tab, MediaStage::Loading, false)
+            } else {
+                (tab, MediaStage::Setup { pending: None }, true)
+            }
+        } else if let Some(tab) = self.media_tab {
+            if let Err(err) = self.driver.navigate(tab, desired.clone()) {
+                let _ = reply.send(Err(RenderError::Failed(format!("navigate: {err}"))));
+                return;
+            }
+            self.media_loading = true;
+            (tab, MediaStage::Loading, false)
+        } else {
+            let tab = TabId::new();
+            if let Err(err) = self.driver.create_tab(tab, desired.clone()) {
+                let _ = reply.send(Err(RenderError::Failed(format!("create tab: {err}"))));
+                return;
+            }
+            self.media_tab = Some(tab);
+            self.media_loading = true;
+            (tab, MediaStage::Loading, false)
+        };
+        if !reuse {
+            self.media_tab_url = Some(desired);
+        }
+        info!(tab = %tab, url = %job.url, "media scan started");
+        let deadline = now + job.timeout;
+        let load_deadline = now + Duration::from_secs(20);
+        self.media = Some(MediaScanRun {
+            job,
+            reply: Some(reply),
+            tab,
+            stage,
+            started: now,
+            deadline,
+            load_deadline,
+            load_complete,
+        });
+    }
+
+    fn advance_media(&mut self, now: Instant) {
+        let Some(mut run) = self.media.take() else {
+            return;
+        };
+        if now >= run.deadline {
+            fail_media(
+                &mut run,
+                RenderError::Timeout("media scan did not finish in time".into()),
+            );
+            return;
+        }
+        loop {
+            match std::mem::replace(&mut run.stage, MediaStage::Done) {
+                MediaStage::Done => return,
+                MediaStage::Loading => {
+                    if !run.load_complete && now < run.load_deadline {
+                        run.stage = MediaStage::Loading;
+                        self.media = Some(run);
+                        return;
+                    }
+                    run.stage = MediaStage::Settling {
+                        until: now + MEDIA_SETTLE,
+                    };
+                    continue;
+                }
+                MediaStage::Settling { until } => {
+                    let target = until.max(self.media_url_changed_at + MEDIA_URL_STABLE);
+                    let cap = run.started + Duration::from_secs(20);
+                    if now < target && now < cap {
+                        run.stage = MediaStage::Settling { until: target };
+                        self.media = Some(run);
+                        return;
+                    }
+                    run.stage = MediaStage::Setup { pending: None };
+                    continue;
+                }
+                MediaStage::Setup { pending } => {
+                    let Some((rid, sent)) = pending else {
+                        match self.driver.evaluate(run.tab, media_scan_setup_script(&run.job)) {
+                            Ok(rid) => {
+                                run.stage = MediaStage::Setup {
+                                    pending: Some((rid, now)),
+                                };
+                                self.media = Some(run);
+                                return;
+                            }
+                            Err(err) => {
+                                fail_media(
+                                    &mut run,
+                                    RenderError::Failed(format!("media scan setup: {err}")),
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    match self.driver.take_reply(rid) {
+                        Some(reply) => match script_reply(reply) {
+                            Ok(_) => {
+                                run.stage = MediaStage::Polling {
+                                    next_poll: now,
+                                    pending: None,
+                                };
+                                continue;
+                            }
+                            Err(err) => {
+                                fail_media(
+                                    &mut run,
+                                    RenderError::Failed(format!("media scan setup: {err}")),
+                                );
+                                return;
+                            }
+                        },
+                        None if now.duration_since(sent) > PROBE_REPLY_TIMEOUT => {
+                            self.driver.forget_reply(rid);
+                            run.stage = MediaStage::Setup { pending: None };
+                            self.media = Some(run);
+                            return;
+                        }
+                        None => {
+                            run.stage = MediaStage::Setup {
+                                pending: Some((rid, sent)),
+                            };
+                            self.media = Some(run);
+                            return;
+                        }
+                    }
+                }
+                MediaStage::Polling { next_poll, pending } => {
+                    if let Some((rid, sent)) = pending {
+                        match self.driver.take_reply(rid) {
+                            Some(reply) => match script_reply(reply) {
+                                Ok(Value::Null) => {
+                                    run.stage = MediaStage::Polling {
+                                        next_poll: now + MEDIA_POLL,
+                                        pending: None,
+                                    };
+                                    self.media = Some(run);
+                                    return;
+                                }
+                                Ok(value) => {
+                                    match media_outcome(&run, value, now) {
+                                        Ok(response) => {
+                                            if let Some(reply) = run.reply.take() {
+                                                info!(
+                                                    tab = %run.tab,
+                                                    items = response.items.len(),
+                                                    elapsed_ms = response.elapsed_ms,
+                                                    "media scan done"
+                                                );
+                                                let _ = reply.send(Ok(response));
+                                            }
+                                        }
+                                        Err(err) => fail_media(&mut run, err),
+                                    }
+                                    return;
+                                }
+                                Err(err) => {
+                                    fail_media(
+                                        &mut run,
+                                        RenderError::Failed(format!("media scan poll: {err}")),
+                                    );
+                                    return;
+                                }
+                            },
+                            None if now.duration_since(sent) > PROBE_REPLY_TIMEOUT => {
+                                self.driver.forget_reply(rid);
+                                run.stage = MediaStage::Polling {
+                                    next_poll: now,
+                                    pending: None,
+                                };
+                                self.media = Some(run);
+                                return;
+                            }
+                            None => {
+                                run.stage = MediaStage::Polling {
+                                    next_poll,
+                                    pending: Some((rid, sent)),
+                                };
+                                self.media = Some(run);
+                                return;
+                            }
+                        }
+                    } else if now >= next_poll {
+                        match self
+                            .driver
+                            .evaluate(run.tab, media_scan_poll_script().to_string())
+                        {
+                            Ok(rid) => {
+                                run.stage = MediaStage::Polling {
+                                    next_poll,
+                                    pending: Some((rid, now)),
+                                };
+                                self.media = Some(run);
+                                return;
+                            }
+                            Err(err) => {
+                                fail_media(
+                                    &mut run,
+                                    RenderError::Failed(format!("media scan poll: {err}")),
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        run.stage = MediaStage::Polling {
+                            next_poll,
+                            pending: None,
+                        };
+                        self.media = Some(run);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Start the next queued DeepSeek operation in the plugin tab.
     fn start_deepseek(&mut self, now: Instant) {
         if self.deepseek.is_some() {
@@ -1610,6 +1997,7 @@ mod tests {
     fn render_job(extra: impl FnOnce(&mut RenderRequest)) -> RenderJob {
         let mut req = RenderRequest {
             url: "https://example.com/".into(),
+            session: None,
             wait_for: None,
             wait_ms: Some(0),
             timeout_ms: Some(10_000),

@@ -19,6 +19,15 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    // Hidden command spawned by SSC's detached instance backend. Must be
+    // handled before Servo/UI startup.
+    if let Some(idx) = args.iter().position(|a| a == "__tunnel-worker") {
+        if let Err(err) = browser_vpn::run_tunnel_worker(&args[idx + 1..]) {
+            tracing::error!(error = %err, "tunnel worker exited with error");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(socket) = content_process_socket(&args) {
         let storage = content_storage(&args);
         let host_file = content_host_file(&args);
@@ -26,6 +35,7 @@ fn main() {
             automation: args
                 .iter()
                 .any(|a| a == browser_automation::AUTOMATION_CONTENT_FLAG),
+            proxy_url: arg_value(&args, "--content-proxy-url"),
         };
         tracing::info!(?socket, ?storage, ?host_file, ?options, "content process entry");
         if let Err(err) = run_content_process(&socket, storage, host_file, options) {
@@ -64,6 +74,8 @@ fn run_browser(args: &[String]) -> BrowserResult<()> {
     browser_ui::run_with(browser_ui::LaunchOptions {
         open_url,
         content_dir: arg_value(args, "--content-dir").map(PathBuf::from),
+        content_proxy: arg_value(args, "--content-proxy-url"),
+        profile: arg_value(args, "--profile"),
     })
 }
 

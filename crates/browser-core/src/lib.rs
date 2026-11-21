@@ -17,8 +17,10 @@ pub use lifecycle::{
     ContentResourceLimits, LifecycleEvent, LifecycleState, TransitionError,
 };
 pub use network::{
-    DirectNetworkPolicy, NetworkPolicy, NetworkRoute, NetworkRouter, ProxyConfig, RequestContext,
-    Route, SettingsNetworkRouter, VpnProfileId,
+    session_proxy, session_route, DirectNetworkPolicy, NetworkPolicy, NetworkRoute, NetworkRouter,
+    ProxyConfig, RequestContext, Route, SessionNetworkRouter, SessionRoutePolicy,
+    SettingsNetworkRouter, VpnBackend, VpnConnectionInfo, VpnError, VpnManager, VpnProfile,
+    VpnProfileId, VpnProtocol, VpnState, FAIL_CLOSED_PROXY_URI,
 };
 pub use process_manager::{
     content_isolation_enabled, ContentProcessHandle, ContentProcessId, ContentProcessManager,

@@ -11,6 +11,9 @@ browser-core = { workspace = true }
 browser-engine = { workspace = true }
 browser-profile = { workspace = true }
 browser-ipc = { workspace = true }
+browser-vpn = { workspace = true }
+serde_json = { workspace = true }
+arboard = "3"
 egui = { workspace = true }
 egui_glow = { workspace = true, features = ["winit"] }
 egui-winit = { workspace = true }

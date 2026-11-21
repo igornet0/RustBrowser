@@ -1,0 +1,30 @@
+name: VPN lock tests
+
+on:
+  push:
+    paths:
+      - "crates/browser-profile/**"
+      - "crates/browser-vpn/**"
+      - ".github/workflows/vpn-locks.yml"
+  pull_request:
+    paths:
+      - "crates/browser-profile/**"
+      - "crates/browser-vpn/**"
+      - ".github/workflows/vpn-locks.yml"
+
+jobs:
+  locks:
+    name: locks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Profile window lock
+        run: cargo test -p browser-profile --lib window_lock
+      - name: Host-wide TUN lock
+        run: cargo test -p browser-vpn --lib tun_lock

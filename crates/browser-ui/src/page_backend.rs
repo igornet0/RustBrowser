@@ -16,14 +16,28 @@ use tracing::{error, info, warn};
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
-use winit::keyboard::{Key as WinitKey, ModifiersState};
+use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{DisplayHandle, WindowHandle};
+
+/// One isolated Servo Content Process owned by a profile/session.
+struct IsolatedSession {
+    remote: RemoteContentSession,
+    content_dir: PathBuf,
+    host_file: Option<PathBuf>,
+    content_args: Vec<String>,
+    needs_tab_restore: bool,
+}
 
 pub enum PageBackend {
     /// P1.1 production: UiSurface for egui GL + remote Servo in Content Process.
     Isolated {
         surface: UiSurface,
-        remote: RemoteContentSession,
+        sessions: HashMap<String, IsolatedSession>,
+        active_session: String,
+        socket_dir: PathBuf,
+        exe: PathBuf,
+        /// Tab → session key (profile id).
+        view_sessions: HashMap<TabId, String>,
         frames: HashMap<TabId, FrameBuffer>,
         nav: HashMap<TabId, (bool, bool)>,
         focused: Option<TabId>,
@@ -46,7 +60,8 @@ pub enum PageBackend {
         last_mouse: PhysicalPosition<f64>,
         modifiers: ModifiersState,
         events: Vec<EngineEvent>,
-        needs_tab_restore: bool,
+        /// Sessions whose process restarted and need their tabs recreated.
+        restore_sessions: Vec<String>,
     },
     /// Legacy/debug only (`RUST_BROWSER_CONTENT=inprocess`).
     Legacy(ServoEngine),
@@ -61,12 +76,20 @@ impl PageBackend {
         socket_dir: PathBuf,
         exe: PathBuf,
         host_file: Option<PathBuf>,
+        extra_args: Vec<String>,
+        session_key: String,
     ) -> BrowserResult<Self> {
         let surface = UiSurface::new(display_handle, window_handle, window_size)?;
-        let remote =
-            RemoteContentSession::start_with_host_file(content_dir, socket_dir, exe, host_file)?;
+        let remote = RemoteContentSession::start_with_options(
+            content_dir.clone(),
+            socket_dir.clone(),
+            exe.clone(),
+            host_file.clone(),
+            extra_args.clone(),
+        )?;
         info!(
             pid = ?remote.content_pid(),
+            session = %session_key,
             "P1.1 isolated content process attached — Browser owns no Servo"
         );
         let toolbar = (f64::from(crate::theme::size::CHROME_H)).max(1.0);
@@ -75,9 +98,24 @@ impl PageBackend {
             window_size.height.saturating_sub(toolbar as u32).max(1),
         );
         let (cw, ch) = clamp_ipc_frame_size(requested.width, requested.height);
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            session_key.clone(),
+            IsolatedSession {
+                remote,
+                content_dir,
+                host_file,
+                content_args: extra_args,
+                needs_tab_restore: false,
+            },
+        );
         Ok(Self::Isolated {
             surface,
-            remote,
+            sessions,
+            active_session: session_key,
+            socket_dir,
+            exe,
+            view_sessions: HashMap::new(),
             frames: HashMap::new(),
             nav: HashMap::new(),
             focused: None,
@@ -93,7 +131,7 @@ impl PageBackend {
             last_mouse: PhysicalPosition::new(0.0, 0.0),
             modifiers: ModifiersState::default(),
             events: Vec::new(),
-            needs_tab_restore: false,
+            restore_sessions: Vec::new(),
         })
     }
 
@@ -108,6 +146,233 @@ impl PageBackend {
         matches!(self, Self::Isolated { .. })
     }
 
+    pub fn has_view(&self, id: EngineViewId) -> bool {
+        match self {
+            Self::Isolated { view_sessions, .. } => view_sessions.contains_key(&id.0),
+            Self::Legacy(_) => false,
+        }
+    }
+
+    pub fn active_session_key(&self) -> Option<&str> {        match self {
+            Self::Isolated { active_session, .. } => Some(active_session),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    pub fn set_active_session(&mut self, key: &str) -> bool {
+        match self {
+            Self::Isolated {
+                sessions,
+                active_session,
+                ..
+            } if sessions.contains_key(key) => {
+                *active_session = key.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ensure a profile/session has a live Content Process with the given
+    /// storage dir, host file and launch args. No-op when already correct.
+    pub fn ensure_session(
+        &mut self,
+        key: &str,
+        content_dir: PathBuf,
+        host_file: Option<PathBuf>,
+        extra_args: Vec<String>,
+    ) -> BrowserResult<()> {
+        match self {
+            Self::Isolated { sessions, .. } => {
+                if let Some(existing) = sessions.get(key) {
+                    if existing.content_dir == content_dir
+                        && existing.host_file == host_file
+                        && existing.content_args == extra_args
+                    {
+                        return Ok(());
+                    }
+                }
+                // Route/storage changed: restart the process AND drop ownership
+                // of its old views so the caller recreates them in the new one.
+                // Keeping stale `view_sessions` entries produced blank tabs.
+                self.restart_session(key, content_dir, host_file, extra_args)
+            }
+            Self::Legacy(_) => Err(BrowserError::engine(
+                "profile sessions require the isolated Content Process",
+            )),
+        }
+    }
+
+    /// Restart one profile/session process and drop its cached views.
+    pub fn restart_session(
+        &mut self,
+        key: &str,
+        content_dir: PathBuf,
+        host_file: Option<PathBuf>,
+        extra_args: Vec<String>,
+    ) -> BrowserResult<()> {
+        match self {
+            Self::Isolated {
+                sessions,
+                socket_dir,
+                exe,
+                view_sessions,
+                frames,
+                nav,
+                focused,
+                frame_versions,
+                textures,
+                restore_sessions,
+                ..
+            } => {
+                if let Some(mut old) = sessions.remove(key) {
+                    old.remote.shutdown();
+                }
+                std::fs::create_dir_all(&content_dir).ok();
+                let remote = RemoteContentSession::start_with_options(
+                    content_dir.clone(),
+                    socket_dir.clone(),
+                    exe.clone(),
+                    host_file.clone(),
+                    extra_args.clone(),
+                )?;
+                sessions.insert(
+                    key.to_string(),
+                    IsolatedSession {
+                        remote,
+                        content_dir,
+                        host_file,
+                        content_args: extra_args,
+                        needs_tab_restore: false,
+                    },
+                );
+                view_sessions.retain(|_, owner| owner != key);
+                restore_sessions.retain(|k| k != key);
+                let ids: Vec<TabId> = frames
+                    .keys()
+                    .copied()
+                    .filter(|id| !view_sessions.contains_key(id))
+                    .collect();
+                for id in ids {
+                    frames.remove(&id);
+                    nav.remove(&id);
+                    frame_versions.remove(&id);
+                    textures.remove(&id);
+                    if *focused == Some(id) {
+                        *focused = None;
+                    }
+                }
+                Ok(())
+            }
+            Self::Legacy(_) => Err(BrowserError::engine(
+                "runtime profile switching requires the isolated Content Process",
+            )),
+        }
+    }
+
+    /// Drop view ownership after a Content Process respawn; caller recreates tabs.
+    pub fn forget_session_views(&mut self, key: &str) {
+        if let Self::Isolated {
+            view_sessions,
+            frames,
+            nav,
+            frame_versions,
+            textures,
+            focused,
+            ..
+        } = self
+        {
+            let ids: Vec<TabId> = view_sessions
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == key)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                view_sessions.remove(&id);
+                frames.remove(&id);
+                nav.remove(&id);
+                frame_versions.remove(&id);
+                textures.remove(&id);
+                if *focused == Some(id) {
+                    *focused = None;
+                }
+            }
+        }
+    }
+
+    pub fn remove_session(&mut self, key: &str) {        if let Self::Isolated {
+            sessions,
+            view_sessions,
+            frames,
+            nav,
+            frame_versions,
+            textures,
+            focused,
+            ..
+        } = self
+        {
+            if let Some(mut old) = sessions.remove(key) {
+                old.remote.shutdown();
+            }
+            let ids: Vec<TabId> = view_sessions
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == key)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                view_sessions.remove(&id);
+                frames.remove(&id);
+                nav.remove(&id);
+                frame_versions.remove(&id);
+                textures.remove(&id);
+                if *focused == Some(id) {
+                    *focused = None;
+                }
+            }
+        }
+    }
+
+    /// Restart the active session with new launch arguments (VPN proxy).
+    pub fn restart_isolated(&mut self, extra_args: Vec<String>) -> BrowserResult<()> {
+        let key = self.active_session_key().map(str::to_string).ok_or_else(|| {
+            BrowserError::engine("VPN route changes require the isolated Content Process")
+        })?;
+        self.restart_isolated_with_for(&key, extra_args)
+    }
+
+    /// Restart a specific session with new launch arguments, keeping its dir.
+    pub fn restart_isolated_with_for(
+        &mut self,
+        key: &str,
+        extra_args: Vec<String>,
+    ) -> BrowserResult<()> {
+        let (dir, host) = match self {
+            Self::Isolated { sessions, .. } => sessions
+                .get(key)
+                .map(|s| (s.content_dir.clone(), s.host_file.clone()))
+                .ok_or_else(|| BrowserError::engine(format!("unknown session {key}")))?,
+            Self::Legacy(_) => {
+                return Err(BrowserError::engine(
+                    "VPN route changes require the isolated Content Process",
+                ))
+            }
+        };
+        self.restart_session(key, dir, host, extra_args)
+    }
+
+    /// Restart active session with a different profile storage directory.
+    pub fn restart_isolated_with(
+        &mut self,
+        new_content_dir: PathBuf,
+        new_host_file: Option<PathBuf>,
+        extra_args: Vec<String>,
+    ) -> BrowserResult<()> {
+        let key = self.active_session_key().map(str::to_string).ok_or_else(|| {
+            BrowserError::engine("runtime profile switching requires the isolated Content Process")
+        })?;
+        self.restart_session(&key, new_content_dir, new_host_file, extra_args)
+    }
+
     pub fn glow_context(&self) -> Arc<glow::Context> {
         match self {
             Self::Isolated { surface, .. } => surface.glow_context(),
@@ -117,7 +382,13 @@ impl PageBackend {
 
     pub fn content_pid(&self) -> Option<u32> {
         match self {
-            Self::Isolated { remote, .. } => remote.content_pid(),
+            Self::Isolated {
+                sessions,
+                active_session,
+                ..
+            } => sessions
+                .get(active_session)
+                .and_then(|s| s.remote.content_pid()),
             Self::Legacy(_) => None,
         }
     }
@@ -152,13 +423,17 @@ impl PageBackend {
         }
     }
 
-    pub fn take_needs_restore(&mut self) -> bool {
+    pub fn take_restore_sessions(&mut self) -> Vec<String> {
         match self {
             Self::Isolated {
-                needs_tab_restore, ..
-            } => std::mem::take(needs_tab_restore),
-            Self::Legacy(_) => false,
+                restore_sessions, ..
+            } => std::mem::take(restore_sessions),
+            Self::Legacy(_) => Vec::new(),
         }
+    }
+
+    pub fn take_needs_restore(&mut self) -> bool {
+        !self.take_restore_sessions().is_empty()
     }
 
     pub fn scale_factor(&self) -> f64 {
@@ -187,15 +462,16 @@ impl PageBackend {
     pub fn set_page_zoom(&mut self, zoom: f32) {
         match self {
             Self::Isolated {
-                remote,
+                sessions,
+                active_session,
                 focused,
                 page_zoom,
                 ..
             } => {
                 let zoom = zoom.clamp(0.1, 10.0);
                 *page_zoom = zoom;
-                if let Some(tab) = *focused {
-                    let _ = remote.set_page_zoom(tab, zoom);
+                if let (Some(tab), Some(session)) = (*focused, sessions.get_mut(active_session)) {
+                    let _ = session.remote.set_page_zoom(tab, zoom);
                 }
             }
             Self::Legacy(engine) => engine.set_page_zoom(zoom),
@@ -211,11 +487,21 @@ impl PageBackend {
         };
         match self {
             Self::Isolated {
-                remote, page_zoom, ..
+                sessions,
+                active_session,
+                view_sessions,
+                page_zoom,
+                ..
             } => {
                 *page_zoom = zoom;
-                if let Err(err) = remote.set_page_zoom(id.0, zoom) {
-                    warn!(?err, "set page zoom");
+                let key = view_sessions
+                    .get(&id.0)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                if let Some(session) = sessions.get_mut(&key) {
+                    if let Err(err) = session.remote.set_page_zoom(id.0, zoom) {
+                        warn!(?err, "set page zoom");
+                    }
                 }
             }
             Self::Legacy(engine) => {
@@ -237,7 +523,7 @@ impl PageBackend {
     /// (physical / window-scale) instead of the capped pixel size.
     fn sync_isolated_viewport(&mut self) {
         let Self::Isolated {
-            remote,
+            sessions,
             requested_size,
             page_size,
             scale,
@@ -258,7 +544,9 @@ impl PageBackend {
         // hidpi = window_scale × (framebuffer / requested) keeps
         // CSS viewport = requested / window_scale.
         let hidpi = (window_scale * (w as f64 / req_w as f64)).clamp(0.1, 8.0);
-        let _ = remote.resize(w, h, hidpi);
+        for session in sessions.values_mut() {
+            let _ = session.remote.resize(w, h, hidpi);
+        }
     }
 
     pub fn set_scale_factor(&mut self, scale: f64) {
@@ -382,16 +670,33 @@ impl PageBackend {
 
     pub fn crash_loop_locked(&self) -> bool {
         match self {
-            Self::Isolated { remote, .. } => remote.crash_loop_locked,
+            Self::Isolated {
+                sessions,
+                active_session,
+                ..
+            } => sessions
+                .get(active_session)
+                .map(|s| s.remote.crash_loop_locked)
+                .unwrap_or(false),
             Self::Legacy(_) => false,
         }
     }
 
     pub fn retry_crash_loop(&mut self) -> BrowserResult<()> {
         match self {
-            Self::Isolated { remote, needs_tab_restore, .. } => {
-                remote.retry_after_crash_loop()?;
-                *needs_tab_restore = true;
+            Self::Isolated {
+                sessions,
+                active_session,
+                restore_sessions,
+                ..
+            } => {
+                if let Some(session) = sessions.get_mut(active_session) {
+                    session.remote.retry_after_crash_loop()?;
+                    session.needs_tab_restore = true;
+                    if !restore_sessions.iter().any(|k| k == active_session) {
+                        restore_sessions.push(active_session.clone());
+                    }
+                }
                 Ok(())
             }
             Self::Legacy(_) => Ok(()),
@@ -401,13 +706,38 @@ impl PageBackend {
     // —— BrowserEngine-shaped API ——
 
     pub fn create_view(&mut self, id: EngineViewId, url: Option<Url>) -> BrowserResult<()> {
+        let key = match self {
+            Self::Isolated { active_session, .. } => active_session.clone(),
+            Self::Legacy(engine) => return engine.create_view(id, url),
+        };
+        self.create_view_in(&key, id, url)
+    }
+
+    /// Create a tab view inside a specific profile/session Content Process.
+    pub fn create_view_in(
+        &mut self,
+        session_key: &str,
+        id: EngineViewId,
+        url: Option<Url>,
+    ) -> BrowserResult<()> {
         match self {
             Self::Isolated {
-                remote, focused, ..
+                sessions,
+                active_session,
+                view_sessions,
+                focused,
+                ..
             } => {
-                remote.create_tab(id.0, url)?;
-                *focused = Some(id.0);
-                remote.focus_tab(id.0)
+                let session = sessions
+                    .get_mut(session_key)
+                    .ok_or_else(|| BrowserError::engine(format!("unknown session {session_key}")))?;
+                session.remote.create_tab(id.0, url)?;
+                view_sessions.insert(id.0, session_key.to_string());
+                if active_session == session_key {
+                    *focused = Some(id.0);
+                    session.remote.focus_tab(id.0)?;
+                }
+                Ok(())
             }
             Self::Legacy(engine) => engine.create_view(id, url),
         }
@@ -416,7 +746,9 @@ impl PageBackend {
     pub fn destroy_view(&mut self, id: EngineViewId) -> BrowserResult<()> {
         match self {
             Self::Isolated {
-                remote,
+                sessions,
+                active_session,
+                view_sessions,
                 frames,
                 nav,
                 focused,
@@ -424,6 +756,9 @@ impl PageBackend {
                 textures,
                 ..
             } => {
+                let key = view_sessions
+                    .remove(&id.0)
+                    .unwrap_or_else(|| active_session.clone());
                 frames.remove(&id.0);
                 nav.remove(&id.0);
                 frame_versions.remove(&id.0);
@@ -431,7 +766,11 @@ impl PageBackend {
                 if *focused == Some(id.0) {
                     *focused = None;
                 }
-                remote.close_tab(id.0)
+                if let Some(session) = sessions.get_mut(&key) {
+                    session.remote.close_tab(id.0)
+                } else {
+                    Ok(())
+                }
             }
             Self::Legacy(engine) => engine.destroy_view(id),
         }
@@ -445,41 +784,82 @@ impl PageBackend {
     pub fn focus_view(&mut self, id: EngineViewId) -> BrowserResult<()> {
         match self {
             Self::Isolated {
-                remote, focused, ..
+                sessions,
+                active_session,
+                view_sessions,
+                focused,
+                ..
             } => {
+                let key = view_sessions
+                    .get(&id.0)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                *active_session = key.clone();
                 *focused = Some(id.0);
-                remote.focus_tab(id.0)
+                if let Some(session) = sessions.get_mut(&key) {
+                    session.remote.focus_tab(id.0)?;
+                }
+                Ok(())
             }
             Self::Legacy(engine) => engine.focus_view(id),
         }
     }
 
-    pub fn navigate(&mut self, id: EngineViewId, url: Url) -> BrowserResult<()> {
+    fn view_remote_mut(
+        &mut self,
+        id: EngineViewId,
+    ) -> Option<&mut RemoteContentSession> {
         match self {
-            Self::Isolated { remote, .. } => remote.navigate(id.0, url),
-            Self::Legacy(engine) => engine.navigate(id, url),
+            Self::Isolated {
+                sessions,
+                active_session,
+                view_sessions,
+                ..
+            } => {
+                let key = view_sessions
+                    .get(&id.0)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                sessions.get_mut(&key).map(|s| &mut s.remote)
+            }
+            Self::Legacy(_) => None,
         }
+    }
+
+    pub fn navigate(&mut self, id: EngineViewId, url: Url) -> BrowserResult<()> {
+        if let Self::Legacy(engine) = self {
+            return engine.navigate(id, url);
+        }
+        self.view_remote_mut(id)
+            .ok_or_else(|| BrowserError::engine("no session for view"))?
+            .navigate(id.0, url)
     }
 
     pub fn reload(&mut self, id: EngineViewId) -> BrowserResult<()> {
-        match self {
-            Self::Isolated { remote, .. } => remote.reload(id.0),
-            Self::Legacy(engine) => engine.reload(id),
+        if let Self::Legacy(engine) = self {
+            return engine.reload(id);
         }
+        self.view_remote_mut(id)
+            .ok_or_else(|| BrowserError::engine("no session for view"))?
+            .reload(id.0)
     }
 
     pub fn go_back(&mut self, id: EngineViewId) -> BrowserResult<()> {
-        match self {
-            Self::Isolated { remote, .. } => remote.go_back(id.0),
-            Self::Legacy(engine) => engine.go_back(id),
+        if let Self::Legacy(engine) = self {
+            return engine.go_back(id);
         }
+        self.view_remote_mut(id)
+            .ok_or_else(|| BrowserError::engine("no session for view"))?
+            .go_back(id.0)
     }
 
     pub fn go_forward(&mut self, id: EngineViewId) -> BrowserResult<()> {
-        match self {
-            Self::Isolated { remote, .. } => remote.go_forward(id.0),
-            Self::Legacy(engine) => engine.go_forward(id),
+        if let Self::Legacy(engine) = self {
+            return engine.go_forward(id);
         }
+        self.view_remote_mut(id)
+            .ok_or_else(|| BrowserError::engine("no session for view"))?
+            .go_forward(id.0)
     }
 
     pub fn can_go_back(&self, id: EngineViewId) -> bool {
@@ -503,10 +883,7 @@ impl PageBackend {
                 // extension; Direct is the default. Do not silently treat Vpn as Direct.
                 match route {
                     Route::Direct => Ok(()),
-                    Route::Proxy(_) => {
-                        warn!("proxy route not yet applied inside content process");
-                        Ok(())
-                    }
+                    Route::Proxy(_) => Ok(()),
                     Route::Vpn(_) | Route::Unavailable { .. } | Route::Block { .. } => Err(
                         BrowserError::engine(
                             "route not available for content process".to_string(),
@@ -527,6 +904,11 @@ impl PageBackend {
             }
             Self::Legacy(engine) => engine.resize(size),
         }
+    }
+
+    /// Re-send the current viewport to every session (after adding a process).
+    pub fn refresh_viewport(&mut self) {
+        self.sync_isolated_viewport();
     }
 
     pub fn paint_webview(&mut self) -> BrowserResult<()> {
@@ -555,94 +937,105 @@ impl PageBackend {
     pub fn poll_events(&mut self) -> Vec<EngineEvent> {
         match self {
             Self::Isolated {
-                remote,
+                sessions,
                 frames,
                 nav,
                 events,
-                needs_tab_restore,
+                restore_sessions,
                 frame_versions,
                 frame_counter,
                 ..
             } => {
-                match remote.poll() {
-                    Ok(msgs) => {
-                        for msg in msgs {
-                            match msg {
-                                ContentToBrowser::UrlChanged { tab_id, url } => {
-                                    events.push(EngineEvent::UrlChanged {
-                                        view: EngineViewId(tab_id),
-                                        url,
-                                    });
-                                }
-                                ContentToBrowser::TitleChanged { tab_id, title } => {
-                                    events.push(EngineEvent::TitleChanged {
-                                        view: EngineViewId(tab_id),
-                                        title: Some(title),
-                                    });
-                                }
-                                ContentToBrowser::LoadStatusChanged { tab_id, loading } => {
-                                    events.push(EngineEvent::LoadStatusChanged {
-                                        view: EngineViewId(tab_id),
-                                        loading,
-                                    });
-                                }
-                                ContentToBrowser::HistoryChanged {
-                                    tab_id,
-                                    can_go_back,
-                                    can_go_forward,
-                                } => {
-                                    nav.insert(tab_id, (can_go_back, can_go_forward));
-                                    events.push(EngineEvent::HistoryChanged {
-                                        view: EngineViewId(tab_id),
-                                        can_go_back,
-                                        can_go_forward,
-                                    });
-                                }
-                                ContentToBrowser::Frame { tab_id, frame } => {
-                                    *frame_counter = frame_counter.wrapping_add(1);
-                                    frame_versions.insert(tab_id, *frame_counter);
-                                    frames.insert(tab_id, frame);
-                                    events.push(EngineEvent::NewFrameReady {
-                                        view: EngineViewId(tab_id),
-                                    });
-                                }
-                                ContentToBrowser::TabCrashed { tab_id, reason } => {
-                                    events.push(EngineEvent::Crashed {
-                                        view: EngineViewId(tab_id),
-                                        reason,
-                                    });
-                                }
-                                ContentToBrowser::Error { tab_id, message } => {
-                                    if message.contains("restarted")
-                                        || message.contains("died")
-                                        || message.contains("hang")
-                                    {
-                                        *needs_tab_restore = true;
-                                    }
-                                    warn!(%message, "content process message");
-                                    // Failed navigate / unknown tab must not leave the spinner spinning.
-                                    if let Some(tab_id) = tab_id {
-                                        events.push(EngineEvent::LoadStatusChanged {
-                                            view: EngineViewId(tab_id),
-                                            loading: false,
-                                        });
-                                    }
-                                }
-                                ContentToBrowser::NavigationFinished { tab_id, url } => {
-                                    events.push(EngineEvent::UrlChanged {
-                                        view: EngineViewId(tab_id),
-                                        url,
-                                    });
-                                    events.push(EngineEvent::LoadStatusChanged {
-                                        view: EngineViewId(tab_id),
-                                        loading: false,
-                                    });
-                                }
-                                _ => {}
+                let mut all = Vec::new();
+                for (key, session) in sessions.iter_mut() {
+                    match session.remote.poll() {
+                        Ok(msgs) => {
+                            for msg in msgs {
+                                all.push((key.clone(), msg));
                             }
                         }
+                        Err(err) => error!(?err, session = %key, "remote poll"),
                     }
-                    Err(err) => error!(?err, "remote poll"),
+                }
+                for (key, msg) in all {
+                    match msg {
+                        ContentToBrowser::UrlChanged { tab_id, url } => {
+                            events.push(EngineEvent::UrlChanged {
+                                view: EngineViewId(tab_id),
+                                url,
+                            });
+                        }
+                        ContentToBrowser::TitleChanged { tab_id, title } => {
+                            events.push(EngineEvent::TitleChanged {
+                                view: EngineViewId(tab_id),
+                                title: Some(title),
+                            });
+                        }
+                        ContentToBrowser::LoadStatusChanged { tab_id, loading } => {
+                            events.push(EngineEvent::LoadStatusChanged {
+                                view: EngineViewId(tab_id),
+                                loading,
+                            });
+                        }
+                        ContentToBrowser::HistoryChanged {
+                            tab_id,
+                            can_go_back,
+                            can_go_forward,
+                        } => {
+                            nav.insert(tab_id, (can_go_back, can_go_forward));
+                            events.push(EngineEvent::HistoryChanged {
+                                view: EngineViewId(tab_id),
+                                can_go_back,
+                                can_go_forward,
+                            });
+                        }
+                        ContentToBrowser::Frame { tab_id, frame } => {
+                            *frame_counter = frame_counter.wrapping_add(1);
+                            frame_versions.insert(tab_id, *frame_counter);
+                            frames.insert(tab_id, frame);
+                            events.push(EngineEvent::NewFrameReady {
+                                view: EngineViewId(tab_id),
+                            });
+                        }
+                        ContentToBrowser::TabCrashed { tab_id, reason } => {
+                            events.push(EngineEvent::Crashed {
+                                view: EngineViewId(tab_id),
+                                reason,
+                            });
+                        }
+                        ContentToBrowser::Error { tab_id, message } => {
+                            if message.contains("restarted")
+                                || message.contains("died")
+                                || message.contains("hang")
+                            {
+                                if let Some(session) = sessions.get_mut(&key) {
+                                    session.needs_tab_restore = true;
+                                }
+                                if !restore_sessions.contains(&key) {
+                                    restore_sessions.push(key.clone());
+                                }
+                            }
+                            warn!(%message, session = %key, "content process message");
+                            // Failed navigate / unknown tab must not leave the spinner spinning.
+                            if let Some(tab_id) = tab_id {
+                                events.push(EngineEvent::LoadStatusChanged {
+                                    view: EngineViewId(tab_id),
+                                    loading: false,
+                                });
+                            }
+                        }
+                        ContentToBrowser::NavigationFinished { tab_id, url } => {
+                            events.push(EngineEvent::UrlChanged {
+                                view: EngineViewId(tab_id),
+                                url,
+                            });
+                            events.push(EngineEvent::LoadStatusChanged {
+                                view: EngineViewId(tab_id),
+                                loading: false,
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 std::mem::take(events)
             }
@@ -661,7 +1054,9 @@ impl PageBackend {
                 engine.handle_window_event(event, content_origin_y, scale_factor);
             }
             Self::Isolated {
-                remote,
+                sessions,
+                active_session,
+                view_sessions,
                 focused,
                 content_origin_x,
                 content_origin_y: origin_y,
@@ -677,6 +1072,13 @@ impl PageBackend {
                     return;
                 }
                 let Some(tab_id) = *focused else {
+                    return;
+                };
+                let key = view_sessions
+                    .get(&tab_id)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                let Some(remote) = sessions.get_mut(&key).map(|s| &mut s.remote) else {
                     return;
                 };
                 let hit_w = requested_size.width.max(1) as f64;
@@ -754,10 +1156,12 @@ impl PageBackend {
                         );
                     }
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
-                        let key = match &key_event.logical_key {
-                            WinitKey::Character(c) => c.to_string(),
-                            WinitKey::Named(named) => format!("Named:{named:?}"),
-                            other => format!("{other:?}"),
+                        // Space is `Named(Space)` in winit but a character in
+                        // `keyboard-types`; the shared encoder handles that.
+                        let Some(key) =
+                            browser_engine::encode_ipc_key(&key_event.logical_key)
+                        else {
+                            return;
                         };
                         let _ = remote.input(
                             tab_id,

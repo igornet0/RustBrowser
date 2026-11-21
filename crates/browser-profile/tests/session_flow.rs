@@ -61,3 +61,36 @@ fn profile_tab_history_session_roundtrip() {
     let history = store2.history.list_recent(10).unwrap();
     assert!(history.len() >= 2);
 }
+
+#[test]
+fn tab_container_membership_survives_session_roundtrip() {
+    let dir = tempdir().unwrap();
+    let mut profiles = ProfileManager::open(dir.path().join("profiles")).unwrap();
+    let personal = profiles.active().unwrap().id;
+    let work = profiles.create("Work").unwrap();
+
+    let mut a = Tab::with_url(Url::parse("https://example.com/a").unwrap());
+    a.profile_id = Some(personal.to_string());
+    let mut b = Tab::with_url(Url::parse("https://example.com/b").unwrap());
+    b.profile_id = Some(work.to_string());
+
+    let state = SessionState {
+        tabs: vec![SessionTab::from(&a), SessionTab::from(&b)],
+        active_tab: b.id,
+        window: WindowState::default(),
+    };
+    let store = profiles.open_store(personal).unwrap();
+    store.session.save(&state).unwrap();
+
+    let reloaded = store.session.load().unwrap().unwrap();
+    assert_eq!(reloaded.tabs.len(), 2);
+    assert_eq!(
+        reloaded.tabs[0].profile_id.as_deref(),
+        Some(personal.to_string().as_str())
+    );
+    assert_eq!(
+        reloaded.tabs[1].profile_id.as_deref(),
+        Some(work.to_string().as_str())
+    );
+    assert_eq!(reloaded.active_tab, b.id);
+}
