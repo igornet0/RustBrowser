@@ -14,7 +14,8 @@ browser-ipc = { workspace = true }
 browser-vpn = { workspace = true }
 serde_json = { workspace = true }
 arboard = "3"
-egui = { workspace = true }
+bytemuck = "1"
+egui = { workspace = true, features = ["bytemuck"] }
 egui_glow = { workspace = true, features = ["winit"] }
 egui-winit = { workspace = true }
 euclid = { workspace = true }

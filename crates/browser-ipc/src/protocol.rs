@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Bump when breaking wire format. Mismatch → content process rejected.
-pub const PROTOCOL_VERSION: u32 = 6;
+///
+/// v7: frames travel as binary messages (raw RGBA) and the browser acknowledges
+/// them with [`BrowserToContent::FrameAck`] for single-frame-in-flight backpressure.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Serializable cookie record used by the session API.
 ///
@@ -142,6 +145,12 @@ pub enum BrowserToContent {
     /// Ask content to paint + send a frame for the focused tab.
     RequestFrame {
         tab_id: TabId,
+    },
+    /// Browser consumed (or dropped as stale) a frame. Content keeps at most one
+    /// frame in flight per tab, so a slow UI naturally backpressures rendering.
+    FrameAck {
+        tab_id: TabId,
+        sequence: u64,
     },
     /// Evaluate JavaScript in the tab's main frame. Answered by
     /// [`ContentToBrowser::ScriptResult`] with the same `request_id`.

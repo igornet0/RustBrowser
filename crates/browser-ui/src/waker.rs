@@ -24,6 +24,12 @@ impl Waker {
     pub fn retire(&self) {
         self.alive.store(false, Ordering::Release);
     }
+
+    /// Wake the event loop from any thread. Inherent wrapper so callers don't
+    /// need the [`servo::EventLoopWaker`] trait in scope.
+    pub fn wake(&self) {
+        <Self as servo::EventLoopWaker>::wake(self);
+    }
 }
 
 impl servo::EventLoopWaker for Waker {

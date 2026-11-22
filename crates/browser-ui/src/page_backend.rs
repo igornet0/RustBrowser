@@ -7,17 +7,42 @@ use browser_core::{BrowserError, BrowserResult, TabId};
 use browser_engine::{
     BrowserEngine, EngineEvent, EngineViewId, ServoEngine, ServoEngineConfig, UiSurface,
 };
-use browser_ipc::{clamp_ipc_frame_size, ContentToBrowser, FrameBuffer, InputEventMsg};
+use browser_ipc::{
+    clamp_ipc_frame_size, ContentToBrowser, ContentWake, FrameBuffer, InputEventMsg,
+};
 use browser_core::Route;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn};
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{DisplayHandle, WindowHandle};
+
+/// Cursor moves are coalesced to ~125 Hz; only the last position matters.
+const MOUSE_COALESCE: Duration = Duration::from_millis(8);
+/// Window resizes are throttled to ~30 Hz with a trailing send.
+const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(33);
+
+/// Build an egui image from Servo's premultiplied RGBA without a per-pixel
+/// conversion. `Color32` is `#[repr(C)] [u8; 4]`, so an aligned buffer can be
+/// reinterpreted in place; unaligned buffers fall back to one memcpy.
+fn color_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> egui::ColorImage {
+    debug_assert_eq!(
+        rgba.len(),
+        (width as usize).saturating_mul(height as usize).saturating_mul(4)
+    );
+    let pixels: Vec<egui::Color32> =
+        if (rgba.as_ptr() as usize) % std::mem::align_of::<egui::Color32>() == 0 {
+            bytemuck::cast_vec(rgba)
+        } else {
+            bytemuck::cast_slice::<u8, egui::Color32>(&rgba).to_vec()
+        };
+    egui::ColorImage::new([width as usize, height as usize], pixels)
+}
 
 /// One isolated Servo Content Process owned by a profile/session.
 struct IsolatedSession {
@@ -62,6 +87,16 @@ pub enum PageBackend {
         events: Vec<EngineEvent>,
         /// Sessions whose process restarted and need their tabs recreated.
         restore_sessions: Vec<String>,
+        /// Wakes winit when the content reader thread has a message.
+        wake: Option<ContentWake>,
+        /// Latest cursor position not yet sent to Content.
+        pending_mouse: Option<(TabId, f64, f64)>,
+        last_mouse_sent: Instant,
+        /// Trailing edge of a resize burst.
+        pending_viewport_at: Option<Instant>,
+        last_viewport_sent: Instant,
+        /// Number of RGBA→texture uploads (for frame metrics).
+        frame_uploads: u64,
     },
     /// Legacy/debug only (`RUST_BROWSER_CONTENT=inprocess`).
     Legacy(ServoEngine),
@@ -77,15 +112,17 @@ impl PageBackend {
         exe: PathBuf,
         host_file: Option<PathBuf>,
         extra_args: Vec<String>,
+        wake: Option<ContentWake>,
         session_key: String,
     ) -> BrowserResult<Self> {
         let surface = UiSurface::new(display_handle, window_handle, window_size)?;
-        let remote = RemoteContentSession::start_with_options(
+        let remote = RemoteContentSession::start_with_options_and_waker(
             content_dir.clone(),
             socket_dir.clone(),
             exe.clone(),
             host_file.clone(),
             extra_args.clone(),
+            wake.clone(),
         )?;
         info!(
             pid = ?remote.content_pid(),
@@ -132,6 +169,12 @@ impl PageBackend {
             modifiers: ModifiersState::default(),
             events: Vec::new(),
             restore_sessions: Vec::new(),
+            wake,
+            pending_mouse: None,
+            last_mouse_sent: Instant::now(),
+            pending_viewport_at: None,
+            last_viewport_sent: Instant::now(),
+            frame_uploads: 0,
         })
     }
 
@@ -223,18 +266,20 @@ impl PageBackend {
                 frame_versions,
                 textures,
                 restore_sessions,
+                wake,
                 ..
             } => {
                 if let Some(mut old) = sessions.remove(key) {
                     old.remote.shutdown();
                 }
                 std::fs::create_dir_all(&content_dir).ok();
-                let remote = RemoteContentSession::start_with_options(
+                let remote = RemoteContentSession::start_with_options_and_waker(
                     content_dir.clone(),
                     socket_dir.clone(),
                     exe.clone(),
                     host_file.clone(),
                     extra_args.clone(),
+                    wake.clone(),
                 )?;
                 sessions.insert(
                     key.to_string(),
@@ -606,6 +651,7 @@ impl PageBackend {
             frames,
             frame_versions,
             textures,
+            frame_uploads,
             ..
         } = self
         else {
@@ -613,31 +659,27 @@ impl PageBackend {
         };
         // Do not request_frame every egui paint — Content pushes dirty frames on its own.
         // Spamming RequestFrame on Retina stalls Content on encode and freezes loads.
-        if let Some(frame) = frames.get(&tab) {
-            if frame.rgba.len()
-                == (frame.width as usize).saturating_mul(frame.height as usize).saturating_mul(4)
-            {
-                let version = frame_versions.get(&tab).copied().unwrap_or(0);
-                let cached_is_current = textures
-                    .get(&tab)
-                    .map(|(v, _)| *v == version)
-                    .unwrap_or(false);
-                let tex = if cached_is_current {
-                    textures
-                        .get(&tab)
-                        .map(|(_, t)| t.clone())
-                        .expect("checked above")
-                } else {
-                    let color = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
+        let version = frame_versions.get(&tab).copied().unwrap_or(0);
+        let cached_is_current = textures
+            .get(&tab)
+            .map(|(v, _)| *v == version)
+            .unwrap_or(false);
+        if !cached_is_current {
+            if let Some(frame) = frames.get_mut(&tab) {
+                let expected = (frame.width as usize)
+                    .saturating_mul(frame.height as usize)
+                    .saturating_mul(4);
+                if frame.rgba.len() == expected {
+                    // Take ownership of the pixel buffer: Servo already produced
+                    // premultiplied RGBA, so the bytes map 1:1 onto `Color32`.
+                    // Reinterpreting avoids a per-pixel multiply over the frame.
+                    let rgba = std::mem::take(&mut frame.rgba);
+                    let color = color_image_from_rgba(frame.width, frame.height, rgba);
                     match textures.entry(tab) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             let (cached_version, tex) = entry.get_mut();
                             tex.set(color, egui::TextureOptions::LINEAR);
                             *cached_version = version;
-                            tex.clone()
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let tex = ui.ctx().load_texture(
@@ -645,17 +687,22 @@ impl PageBackend {
                                 color,
                                 egui::TextureOptions::LINEAR,
                             );
-                            entry.insert((version, tex.clone()));
-                            tex
+                            entry.insert((version, tex));
                         }
                     }
-                };
-                ui.put(
-                    rect,
-                    egui::Image::new(&tex).fit_to_exact_size(rect.size()),
-                );
-                return;
+                    *frame_uploads = frame_uploads.wrapping_add(1);
+                    if *frame_uploads % 60 == 0 {
+                        debug!(uploads = *frame_uploads, tab = %tab, "frame texture upload");
+                    }
+                }
             }
+        }
+        if let Some((_, tex)) = textures.get(&tab) {
+            ui.put(
+                rect,
+                egui::Image::new(tex).fit_to_exact_size(rect.size()),
+            );
+            return;
         }
         ui.painter()
             .rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 20, 28));
@@ -897,12 +944,139 @@ impl PageBackend {
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> BrowserResult<()> {
         match self {
-            Self::Isolated { requested_size, .. } => {
-                *requested_size = size;
-                self.sync_isolated_viewport();
-                Ok(())
+            Self::Isolated { requested_size, .. } => *requested_size = size,
+            Self::Legacy(engine) => return engine.resize(size),
+        }
+        // The UI surface resizes immediately (see `resize_window`); the Servo
+        // viewport is throttled so a drag doesn't restart layout on every pixel.
+        self.schedule_viewport_sync();
+        Ok(())
+    }
+
+    /// Send the viewport now, or arm a trailing send ~30 Hz during a drag.
+    fn schedule_viewport_sync(&mut self) {
+        let now = Instant::now();
+        let (last_sent, pending) = match self {
+            Self::Isolated {
+                last_viewport_sent,
+                pending_viewport_at,
+                ..
+            } => (*last_viewport_sent, *pending_viewport_at),
+            Self::Legacy(_) => return,
+        };
+        if pending.is_none() && now.duration_since(last_sent) >= VIEWPORT_DEBOUNCE {
+            self.sync_isolated_viewport();
+            if let Self::Isolated {
+                last_viewport_sent,
+                pending_viewport_at,
+                ..
+            } = self
+            {
+                *last_viewport_sent = now;
+                *pending_viewport_at = None;
             }
-            Self::Legacy(engine) => engine.resize(size),
+        } else if let Self::Isolated {
+            pending_viewport_at,
+            ..
+        } = self
+        {
+            *pending_viewport_at = Some(last_sent + VIEWPORT_DEBOUNCE);
+        }
+    }
+
+    /// Time until the active Content sessions need a heartbeat or restart.
+    /// `None` means no timer is pending (the UI can wait indefinitely).
+    pub fn next_content_deadline(&self) -> Option<Duration> {
+        let Self::Isolated { sessions, .. } = self else {
+            return None;
+        };
+        sessions
+            .values()
+            .filter_map(|s| s.remote.next_heartbeat_in())
+            .min()
+    }
+
+    /// Earliest deadline for coalesced input (mouse) or a trailing resize.
+    /// The UI loop sleeps until this instead of polling every frame.
+    pub fn next_input_deadline(&self) -> Option<Duration> {
+        let Self::Isolated {
+            pending_mouse,
+            last_mouse_sent,
+            pending_viewport_at,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let now = Instant::now();
+        let mouse = pending_mouse
+            .is_some()
+            .then(|| MOUSE_COALESCE.saturating_sub(now.duration_since(*last_mouse_sent)));
+        let viewport = pending_viewport_at.map(|at| at.saturating_duration_since(now));
+        match (mouse, viewport) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Flush a coalesced mouse position / throttled viewport once its deadline
+    /// passes. Called from the UI tick; cheap when nothing is pending.
+    pub fn flush_pending_input(&mut self) {
+        let now = Instant::now();
+        let flush_viewport = match self {
+            Self::Isolated {
+                pending_viewport_at,
+                ..
+            } => pending_viewport_at.is_some_and(|at| now >= at),
+            Self::Legacy(_) => false,
+        };
+        if flush_viewport {
+            self.sync_isolated_viewport();
+            if let Self::Isolated {
+                last_viewport_sent,
+                pending_viewport_at,
+                ..
+            } = self
+            {
+                *last_viewport_sent = now;
+                *pending_viewport_at = None;
+            }
+        }
+        let send_mouse = match self {
+            Self::Isolated {
+                pending_mouse,
+                last_mouse_sent,
+                ..
+            } => {
+                pending_mouse.is_some()
+                    && now.duration_since(*last_mouse_sent) >= MOUSE_COALESCE
+            }
+            Self::Legacy(_) => false,
+        };
+        if send_mouse {
+            let Self::Isolated {
+                sessions,
+                view_sessions,
+                active_session,
+                pending_mouse,
+                last_mouse_sent,
+                ..
+            } = self
+            else {
+                return;
+            };
+            if let Some((tab_id, x, y)) = pending_mouse.take() {
+                let key = view_sessions
+                    .get(&tab_id)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                if let Some(session) = sessions.get_mut(&key) {
+                    let _ = session.remote.input(tab_id, InputEventMsg::MouseMove { x, y });
+                }
+                *last_mouse_sent = now;
+            }
         }
     }
 
@@ -1061,6 +1235,8 @@ impl PageBackend {
                 content_origin_x,
                 content_origin_y: origin_y,
                 last_mouse,
+                pending_mouse,
+                last_mouse_sent,
                 requested_size,
                 page_size,
                 modifiers,
@@ -1114,10 +1290,17 @@ impl PageBackend {
                     WindowEvent::CursorMoved { position, .. } => {
                         *last_mouse = *position;
                         if let Some((x, y)) = in_page(*position) {
-                            let _ = remote.input(
-                                tab_id,
-                                InputEventMsg::MouseMove { x, y },
-                            );
+                            // Coalesce pointer moves: Content only needs the
+                            // latest position, and each one triggers hit-testing.
+                            let now = Instant::now();
+                            if now.duration_since(*last_mouse_sent) >= MOUSE_COALESCE {
+                                let _ =
+                                    remote.input(tab_id, InputEventMsg::MouseMove { x, y });
+                                *last_mouse_sent = now;
+                                *pending_mouse = None;
+                            } else {
+                                *pending_mouse = Some((tab_id, x, y));
+                            }
                         }
                     }
                     WindowEvent::MouseInput { state, button, .. } => {

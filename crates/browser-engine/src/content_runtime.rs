@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use url::Url;
 use winit::dpi::PhysicalSize;
 
@@ -189,6 +189,10 @@ struct ContentRuntime {
     scale: f64,
     wake: Arc<AtomicBool>,
     last_frame: Instant,
+    /// At most one unacknowledged frame per tab (single-frame-in-flight backpressure).
+    frame_in_flight: Option<(TabId, u64, Instant)>,
+    dropped_frames: u64,
+    sent_frames: u64,
 }
 
 impl ContentRuntime {
@@ -275,6 +279,9 @@ impl ContentRuntime {
             scale: 1.0,
             wake,
             last_frame: Instant::now(),
+            frame_in_flight: None,
+            dropped_frames: 0,
+            sent_frames: 0,
         })
     }
 
@@ -541,18 +548,26 @@ impl ContentRuntime {
         self.servo.spin_event_loop();
     }
 
-    fn capture_frame(&mut self, tab_id: TabId) -> Option<FrameBuffer> {
+    /// Paint and read the framebuffer back to CPU. Returns the frame plus the
+    /// readback duration (GPU→CPU copy), which is the dominant render cost in
+    /// the isolated software path.
+    fn capture_frame(&mut self, tab_id: TabId) -> Option<(FrameBuffer, Duration)> {
         let wv = self.views.get(&tab_id)?;
         wv.paint();
         let w = self.page_size.width as i32;
         let h = self.page_size.height as i32;
         let rect = euclid::Box2D::new(euclid::Point2D::new(0, 0), euclid::Point2D::new(w, h));
+        let started = Instant::now();
         let img = self.context.read_to_image(rect)?;
-        Some(FrameBuffer {
-            width: img.width(),
-            height: img.height(),
-            rgba: img.into_raw(),
-        })
+        let readback = started.elapsed();
+        Some((
+            FrameBuffer {
+                width: img.width(),
+                height: img.height(),
+                rgba: img.into_raw(),
+            },
+            readback,
+        ))
     }
 
     fn evaluate_script(&mut self, request_id: u64, tab_id: TabId, script: String) {
@@ -710,10 +725,15 @@ pub fn run_content_process(
     info!(generation, "content process ready");
     let mut running = true;
 
-    let mut send_out = |writer: &mut IpcWriter, rid: u64, seq: u64, msg: ContentToBrowser| {
+    let send_out = |writer: &mut IpcWriter, rid: u64, seq: u64, msg: ContentToBrowser| {
         writer.generation = generation;
         writer.send(&Envelope::full(rid, generation, seq, msg))
     };
+    let send_frame_out =
+        |writer: &mut IpcWriter, rid: u64, seq: u64, tab_id: TabId, frame: &FrameBuffer| {
+            writer.generation = generation;
+            writer.send_frame(rid, generation, seq, tab_id, frame)
+        };
 
     while running {
         runtime.spin();
@@ -800,24 +820,29 @@ pub fn run_content_process(
                         runtime.handle_input(tab_id, event);
                     }
                     BrowserToContent::RequestFrame { tab_id } => {
-                        if let Some(frame) = runtime.capture_frame(tab_id) {
+                        if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
                             let raw = frame.byte_len();
-                            // Avoid encoding an oversized base64 frame.
-                            if raw.saturating_mul(4) / 3 > browser_ipc::MAX_MESSAGE_SIZE {
-                                warn!(
-                                    raw,
-                                    "skip RequestFrame — would exceed IPC base64 budget"
-                                );
+                            if raw + browser_ipc::FRAME_HEADER_LEN
+                                > browser_ipc::MAX_MESSAGE_SIZE
+                            {
+                                warn!(raw, "skip RequestFrame — would exceed IPC budget");
                             } else {
                                 let seq = out_seq;
                                 out_seq += 1;
-                                match send_out(
-                                    &mut writer,
-                                    rid,
-                                    seq,
-                                    ContentToBrowser::Frame { tab_id, frame },
-                                ) {
-                                    Ok(()) => {}
+                                let started = Instant::now();
+                                match send_frame_out(&mut writer, rid, seq, tab_id, &frame) {
+                                    Ok(()) => {
+                                        runtime.frame_in_flight =
+                                            Some((tab_id, seq, Instant::now()));
+                                        runtime.sent_frames += 1;
+                                        debug!(
+                                            tab = %tab_id,
+                                            bytes = raw,
+                                            readback_us = readback.as_micros() as u64,
+                                            write_us = started.elapsed().as_micros() as u64,
+                                            "frame sent (requested)"
+                                        );
+                                    }
                                     Err(browser_ipc::IpcError::TooLarge(n)) => {
                                         warn!(n, "skip oversized frame");
                                     }
@@ -825,6 +850,13 @@ pub fn run_content_process(
                                         running = false;
                                     }
                                 }
+                            }
+                        }
+                    }
+                    BrowserToContent::FrameAck { tab_id, sequence } => {
+                        if let Some((pending_tab, pending_seq, _)) = runtime.frame_in_flight {
+                            if pending_tab == tab_id && pending_seq == sequence {
+                                runtime.frame_in_flight = None;
                             }
                         }
                     }
@@ -952,39 +984,68 @@ pub fn run_content_process(
             .unwrap_or(false);
         if dirty && runtime.last_frame.elapsed() > Duration::from_millis(33) {
             if let Some(tab_id) = runtime.focused {
-                if let Some(frame) = runtime.capture_frame(tab_id) {
-                    let raw = frame.byte_len();
-                    if raw.saturating_mul(4) / 3 > browser_ipc::MAX_MESSAGE_SIZE {
-                        warn!(raw, "skip dirty frame — would exceed IPC base64 budget");
-                        if let Ok(mut d) = runtime.shared.dirty.lock() {
-                            *d = false;
-                        }
-                    } else {
-                        next_id += 1;
-                        let seq = out_seq;
-                        out_seq += 1;
-                        match send_out(
-                            &mut writer,
-                            next_id,
-                            seq,
-                            ContentToBrowser::Frame { tab_id, frame },
-                        ) {
-                            Ok(()) => {
-                                if let Ok(mut d) = runtime.shared.dirty.lock() {
-                                    *d = false;
+                // Single-frame-in-flight: never spend a readback on a frame the
+                // browser has not consumed yet. A lost ack must not freeze the
+                // page, so expire the slot after 500 ms.
+                let blocked = matches!(
+                    runtime.frame_in_flight,
+                    Some((pending_tab, _, at))
+                        if pending_tab == tab_id
+                            && at.elapsed() < Duration::from_millis(500)
+                );
+                if blocked {
+                    runtime.dropped_frames += 1;
+                } else {
+                    if runtime
+                        .frame_in_flight
+                        .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_millis(500))
+                    {
+                        runtime.frame_in_flight = None;
+                    }
+                    // Clear dirty before capture: damage arriving while we paint
+                    // re-sets it, so a newer state is never lost.
+                    if let Ok(mut d) = runtime.shared.dirty.lock() {
+                        *d = false;
+                    }
+                    if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
+                        let raw = frame.byte_len();
+                        if raw + browser_ipc::FRAME_HEADER_LEN
+                            > browser_ipc::MAX_MESSAGE_SIZE
+                        {
+                            warn!(raw, "skip dirty frame — would exceed IPC budget");
+                        } else {
+                            next_id += 1;
+                            let seq = out_seq;
+                            out_seq += 1;
+                            let started = Instant::now();
+                            match send_frame_out(&mut writer, next_id, seq, tab_id, &frame) {
+                                Ok(()) => {
+                                    runtime.frame_in_flight =
+                                        Some((tab_id, seq, Instant::now()));
+                                    runtime.sent_frames += 1;
+                                    runtime.last_frame = Instant::now();
+                                    if runtime.sent_frames % 30 == 0 {
+                                        debug!(
+                                            tab = %tab_id,
+                                            bytes = raw,
+                                            readback_us = readback.as_micros() as u64,
+                                            write_us = started.elapsed().as_micros() as u64,
+                                            dropped = runtime.dropped_frames,
+                                            "frame sent (dirty)"
+                                        );
+                                    }
                                 }
-                                runtime.last_frame = Instant::now();
-                            }
-                            Err(browser_ipc::IpcError::TooLarge(n)) => {
-                                warn!(n, "skip oversized dirty frame");
-                                if let Ok(mut d) = runtime.shared.dirty.lock() {
-                                    *d = false;
+                                Err(browser_ipc::IpcError::TooLarge(n)) => {
+                                    warn!(n, "skip oversized dirty frame");
+                                }
+                                Err(_) => {
+                                    running = false;
                                 }
                             }
-                            Err(_) => {
-                                running = false;
-                            }
                         }
+                    } else if let Ok(mut d) = runtime.shared.dirty.lock() {
+                        // Paint/readback failed: retry on the next loop.
+                        *d = true;
                     }
                 }
             }

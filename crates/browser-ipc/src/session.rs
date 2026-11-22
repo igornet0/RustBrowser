@@ -11,16 +11,53 @@ use crate::{
     Envelope, InboundOrder, InputEventMsg, IpcError, IpcReader, IpcWriter, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
+
+/// Called from the content reader thread when a message is queued. The desktop
+/// UI uses it to wake winit (`EventLoopProxy`) instead of polling every 16 ms.
+pub type ContentWake = Arc<dyn Fn() + Send + Sync>;
+
+type ReaderMessage = Result<Envelope<ContentToBrowser>, IpcError>;
+
+struct ReaderThread {
+    stop: Arc<AtomicBool>,
+    /// Cloned stream used only to unblock the reader on shutdown.
+    kick: UnixStream,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ReaderThread {
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.kick.shutdown(Shutdown::Read);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ReaderThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 pub struct RemoteContentSession {
     pub manager: ContentProcessManager,
     pub process_id: ContentProcessId,
     writer: Option<IpcWriter>,
-    reader: Option<IpcReader>,
+    /// Background reader; parsing/base64/binary framing never runs on the UI thread.
+    reader_thread: Option<ReaderThread>,
+    inbound_rx: Option<mpsc::Receiver<ReaderMessage>>,
+    wake: Option<ContentWake>,
     pub pending_events: Vec<ContentToBrowser>,
     /// Replies to request/response commands (script, screenshot), keyed by `request_id`.
     pending_replies: HashMap<u64, ContentToBrowser>,
@@ -57,6 +94,26 @@ impl RemoteContentSession {
         host_file: Option<PathBuf>,
         extra_args: Vec<String>,
     ) -> BrowserResult<Self> {
+        Self::start_with_options_and_waker(
+            content_dir,
+            socket_dir,
+            exe,
+            host_file,
+            extra_args,
+            None,
+        )
+    }
+
+    /// Like [`Self::start_with_options`], with an optional wake callback invoked
+    /// by the background reader whenever a message is ready.
+    pub fn start_with_options_and_waker(
+        content_dir: PathBuf,
+        socket_dir: PathBuf,
+        exe: PathBuf,
+        host_file: Option<PathBuf>,
+        extra_args: Vec<String>,
+        wake: Option<ContentWake>,
+    ) -> BrowserResult<Self> {
         let mut manager =
             ContentProcessManager::with_host_file(content_dir, socket_dir, exe, host_file)?;
         manager.extra_args = extra_args;
@@ -70,7 +127,9 @@ impl RemoteContentSession {
             manager,
             process_id,
             writer: None,
-            reader: None,
+            reader_thread: None,
+            inbound_rx: None,
+            wake,
             pending_events: Vec::new(),
             pending_replies: HashMap::new(),
             crash_loop_locked: false,
@@ -97,6 +156,9 @@ impl RemoteContentSession {
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .ok();
+        let kick = stream
+            .try_clone()
+            .map_err(|e| BrowserError::Other(e.to_string()))?;
 
         let mut writer = IpcWriter::new(
             stream
@@ -124,7 +186,7 @@ impl RemoteContentSession {
         let mut got_ack = false;
         let mut got_ready = false;
         while Instant::now() < deadline && !(got_ack && got_ready) {
-            match reader.try_recv::<ContentToBrowser>() {
+            match reader.try_recv_content_to_browser() {
                 Ok(Some(env)) => {
                     if let Err(err) = validate_content_to_browser(&env.payload) {
                         return Err(BrowserError::Other(err.to_string()));
@@ -160,11 +222,92 @@ impl RemoteContentSession {
         }
 
         reader.expected_generation = Some(self.generation);
+        // The reader now runs on its own thread, so it can block on the socket.
+        // A polling timeout here would risk desyncing framing if it fired in the
+        // middle of a 4-byte length prefix. Shutdown is done via `kick`.
+        reader.set_read_timeout(None);
         self.writer = Some(writer);
-        self.reader = Some(reader);
+        self.start_reader(reader, kick)?;
         self.inbound.reset(self.generation);
         info!(%self.process_id, generation = self.generation, "remote content session ready");
         Ok(())
+    }
+
+    /// Move the blocking socket reader onto its own thread. The UI thread only
+    /// drains a channel, so a 12 MiB frame never stalls egui/winit.
+    fn start_reader(&mut self, mut reader: IpcReader, kick: UnixStream) -> BrowserResult<()> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<ReaderMessage>();
+        let thread_stop = stop.clone();
+        let wake = self.wake.clone();
+        let name = format!("content-reader-{}", self.process_id);
+        let join = std::thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                let mut frames = 0u64;
+                let mut bytes = 0u64;
+                let mut read_time = Duration::ZERO;
+                loop {
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    let msg = reader.recv_content_to_browser();
+                    let elapsed = t0.elapsed();
+                    match msg {
+                        Ok(env) => {
+                            if let ContentToBrowser::Frame { frame, .. } = &env.payload {
+                                frames += 1;
+                                bytes += frame.byte_len() as u64;
+                                read_time += elapsed;
+                                if frames % 30 == 0 {
+                                    debug!(
+                                        frames,
+                                        avg_read_us = (read_time.as_micros() / frames as u128) as u64,
+                                        bytes,
+                                        "frame ipc read"
+                                    );
+                                }
+                            }
+                            if tx.send(Ok(env)).is_err() {
+                                break;
+                            }
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                        }
+                        Err(IpcError::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| BrowserError::Other(format!("spawn content reader: {e}")))?;
+
+        self.reader_thread = Some(ReaderThread {
+            stop,
+            kick,
+            join: Some(join),
+        });
+        self.inbound_rx = Some(rx);
+        Ok(())
+    }
+
+    fn stop_reader(&mut self) {
+        self.inbound_rx = None;
+        if let Some(mut thread) = self.reader_thread.take() {
+            thread.stop();
+        }
     }
 
     fn alloc_rid(&mut self) -> u64 {
@@ -317,12 +460,21 @@ impl RemoteContentSession {
     }
 
     fn pump_reader(&mut self) -> BrowserResult<()> {
-        let Some(reader) = self.reader.as_mut() else {
+        // Take the receiver out so the loop can mutate `self` (ordering,
+        // pending events, death handling) without borrow conflicts.
+        let Some(rx) = self.inbound_rx.take() else {
             return Ok(());
         };
+        let mut keep_rx = true;
+        let mut frame_acks: HashMap<TabId, u64> = HashMap::new();
         loop {
-            match reader.try_recv::<ContentToBrowser>() {
-                Ok(Some(env)) => {
+            match rx.try_recv() {
+                Ok(Ok(env)) => {
+                    // Acknowledge every frame we read, even if ordering drops it:
+                    // otherwise Content would wait forever for a stale frame.
+                    if let ContentToBrowser::Frame { tab_id, .. } = &env.payload {
+                        frame_acks.insert(*tab_id, env.sequence);
+                    }
                     if let Err(err) = validate_content_to_browser(&env.payload) {
                         warn!(%err, "dropping invalid content message");
                         continue;
@@ -361,37 +513,80 @@ impl RemoteContentSession {
                     }
                     self.pending_events.push(env.payload);
                 }
-                Ok(None) => break,
-                Err(IpcError::Disconnected) => {
+                Ok(Err(IpcError::Disconnected)) => {
                     warn!("content ipc disconnected");
+                    keep_rx = false;
+                    self.stop_reader();
                     self.handle_death()?;
                     break;
                 }
-                Err(IpcError::Validation(msg)) => {
+                Ok(Err(IpcError::Validation(msg))) => {
                     warn!(%msg, "ipc validation failed — fail-closed drop");
                     continue;
                 }
-                Err(IpcError::VersionMismatch { expected, got }) => {
+                Ok(Err(IpcError::VersionMismatch { expected, got })) => {
+                    self.stop_reader();
                     return Err(BrowserError::Other(format!(
                         "protocol mismatch expected={expected} got={got}"
                     )));
                 }
-                Err(IpcError::TooLarge(n)) => {
+                Ok(Err(IpcError::TooLarge(n))) => {
                     warn!(n, "oversized content message dropped");
                     continue;
                 }
-                Err(e) => return Err(BrowserError::Other(e.to_string())),
+                Ok(Err(e)) => {
+                    warn!(?e, "content reader failed");
+                    keep_rx = false;
+                    self.stop_reader();
+                    self.handle_death()?;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.reader_thread.is_some() {
+                        warn!("content reader stopped");
+                        keep_rx = false;
+                        self.stop_reader();
+                        self.handle_death()?;
+                    }
+                    break;
+                }
+            }
+        }
+        if keep_rx {
+            self.inbound_rx = Some(rx);
+        }
+        for (tab_id, sequence) in frame_acks {
+            if let Err(err) = self.send(BrowserToContent::FrameAck { tab_id, sequence }) {
+                warn!(?err, "frame ack failed");
             }
         }
         Ok(())
     }
 
     fn maybe_heartbeat(&mut self) -> BrowserResult<()> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
         if self.last_heartbeat_sent.elapsed() >= self.heartbeat_every {
             self.send(BrowserToContent::Heartbeat)?;
             self.last_heartbeat_sent = Instant::now();
         }
         Ok(())
+    }
+
+    /// Time until the next heartbeat / restart attempt. The UI uses this instead
+    /// of waking the event loop every 16 ms while idle.
+    pub fn next_heartbeat_in(&self) -> Option<Duration> {
+        if self.writer.is_none() {
+            return self
+                .restart_after
+                .map(|at| at.saturating_duration_since(Instant::now()));
+        }
+        Some(
+            self.heartbeat_every
+                .saturating_sub(self.last_heartbeat_sent.elapsed()),
+        )
     }
 
     fn check_liveness(&mut self) -> BrowserResult<()> {
@@ -431,8 +626,8 @@ impl RemoteContentSession {
     }
 
     fn handle_death(&mut self) -> BrowserResult<()> {
+        self.stop_reader();
         self.writer = None;
-        self.reader = None;
         match self.manager.on_crash(self.process_id)? {
             RestartDecision::CrashLoop => {
                 self.crash_loop_locked = true;
@@ -476,6 +671,7 @@ impl RemoteContentSession {
                 "refusing content respawn during browser shutdown".into(),
             ));
         }
+        self.stop_reader();
         let tabs: Vec<TabId> = self.manager.tab_to_process.keys().copied().collect();
         let old_pid = self
             .manager
@@ -523,14 +719,18 @@ impl RemoteContentSession {
     }
 
     pub fn writer_connected(&self) -> bool {
-        self.writer.is_some() && self.reader.is_some()
+        self.writer.is_some() && self.reader_thread.is_some()
     }
 
     pub fn shutdown(&mut self) {
         self.manager.shutting_down = true;
         self.restart_after = None;
-        if self.writer.is_some() {
+        let was_connected = self.writer.is_some();
+        if was_connected {
             let _ = self.send(BrowserToContent::Shutdown);
+        }
+        self.stop_reader();
+        if was_connected {
             // Give Servo time to flush `cookie_jar.json` / `auth_cache.json` before
             // the process is killed. Without this wait a restart loses the session.
             self.manager
@@ -538,7 +738,6 @@ impl RemoteContentSession {
         }
         self.manager.shutdown_all();
         self.writer = None;
-        self.reader = None;
     }
 
     pub fn needs_tab_restore(&self) -> bool {

@@ -183,6 +183,12 @@ impl ApplicationHandler<WakerEvent> for App {
                 content_args.push("--content-proxy-url".to_string());
                 content_args.push(proxy.to_string());
             }
+            // The content reader thread wakes winit through this proxy, so the
+            // UI can sleep instead of polling IPC every 16 ms.
+            let content_wake: browser_ipc::ContentWake = {
+                let w = waker.clone();
+                Arc::new(move || w.wake())
+            };
             match PageBackend::start_isolated(
                 display_handle,
                 window_handle,
@@ -192,6 +198,7 @@ impl ApplicationHandler<WakerEvent> for App {
                 exe,
                 host_file,
                 content_args,
+                Some(content_wake),
                 controller
                     .active_profile_key()
                     .unwrap_or_else(|| "default".into()),
@@ -309,9 +316,10 @@ impl ApplicationHandler<WakerEvent> for App {
         if state.controller.poll_vpn(&mut state.engine) {
             state.window.request_redraw();
         }
-        // Isolated path: poll IPC even when the Servo waker is absent.
+        // Isolated path: drain IPC and flush any coalesced input.
         if state.engine.is_isolated() {
             let events = state.engine.poll_events();
+            state.engine.flush_pending_input();
             if !events.is_empty() {
                 apply_events(state, events);
                 state.window.request_redraw();
@@ -359,10 +367,19 @@ impl ApplicationHandler<WakerEvent> for App {
                 Instant::now() + Duration::from_millis(100),
             ));
         } else if state.engine.is_isolated() {
-            // Keep polling Content IPC / frames (~60 Hz).
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
+            // Sleep until the reader thread wakes us (IPC) or a heartbeat /
+            // coalesced-input deadline is due. No 60 Hz idle polling.
+            let now = Instant::now();
+            let input = state.engine.next_input_deadline().map(|d| now + d);
+            let content = state.engine.next_content_deadline().map(|d| now + d);
+            match (input, content) {
+                (Some(a), Some(b)) => {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(a.min(b)))
+                }
+                (Some(a), None) => event_loop.set_control_flow(ControlFlow::WaitUntil(a)),
+                (None, Some(b)) => event_loop.set_control_flow(ControlFlow::WaitUntil(b)),
+                (None, None) => event_loop.set_control_flow(ControlFlow::Wait),
+            }
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }

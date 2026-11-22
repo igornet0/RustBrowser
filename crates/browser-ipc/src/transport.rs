@@ -1,10 +1,11 @@
-use crate::protocol::{Envelope, PROTOCOL_VERSION};
+use crate::protocol::{Envelope, FrameBuffer, PROTOCOL_VERSION};
 use crate::validate::{
-    validate_browser_to_content, validate_content_to_browser, validate_envelope_meta,
-    MAX_MESSAGE_SIZE,
+    checked_frame_bytes, validate_browser_to_content, validate_content_to_browser,
+    validate_envelope_meta, MAX_MESSAGE_SIZE,
 };
 use crate::BrowserToContent;
 use crate::ContentToBrowser;
+use browser_core::TabId;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,6 +13,19 @@ use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{error, info};
+use uuid::Uuid;
+
+/// Marks a binary frame body. JSON envelopes always start with `{` (0x7B), so
+/// both formats can share one length-prefixed stream without a type tag.
+pub const FRAME_MAGIC: [u8; 4] = *b"RBFR";
+
+/// Fixed binary frame header (everything before the raw RGBA payload).
+///
+/// ```text
+/// magic(4) | version(4) | generation(8) | request_id(8) | sequence(8)
+///          | tab_uuid(16) | width(4) | height(4) | rgba_len(4)
+/// ```
+pub const FRAME_HEADER_LEN: usize = 4 + 4 + 8 + 8 + 8 + 16 + 4 + 4 + 4;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -112,6 +126,48 @@ impl IpcWriter {
         ))
     }
 
+    /// Send a frame as a binary message: fixed header + raw RGBA, no JSON and
+    /// no base64. The RGBA buffer is written directly from `frame.rgba`.
+    pub fn send_frame(
+        &mut self,
+        request_id: u64,
+        generation: u64,
+        sequence: u64,
+        tab_id: TabId,
+        frame: &FrameBuffer,
+    ) -> Result<(), IpcError> {
+        let expected = checked_frame_bytes(frame.width, frame.height)?;
+        if frame.rgba.len() != expected {
+            return Err(IpcError::Validation(format!(
+                "frame rgba len {} != width*height*4 ({expected})",
+                frame.rgba.len()
+            )));
+        }
+        let body_len = FRAME_HEADER_LEN
+            .checked_add(frame.rgba.len())
+            .ok_or(IpcError::TooLarge(usize::MAX))?;
+        if body_len > MAX_MESSAGE_SIZE {
+            return Err(IpcError::TooLarge(body_len));
+        }
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        header[0..4].copy_from_slice(&FRAME_MAGIC);
+        header[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        header[8..16].copy_from_slice(&generation.to_le_bytes());
+        header[16..24].copy_from_slice(&request_id.to_le_bytes());
+        header[24..32].copy_from_slice(&sequence.to_le_bytes());
+        header[32..48].copy_from_slice(tab_id.0.as_bytes());
+        header[48..52].copy_from_slice(&frame.width.to_le_bytes());
+        header[52..56].copy_from_slice(&frame.height.to_le_bytes());
+        header[56..60].copy_from_slice(&(frame.rgba.len() as u32).to_le_bytes());
+
+        let len = (body_len as u32).to_le_bytes();
+        self.stream.write_all(&len)?;
+        self.stream.write_all(&header)?;
+        self.stream.write_all(&frame.rgba)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
     pub fn try_clone_reader(&self) -> Result<IpcReader, IpcError> {
         Ok(IpcReader {
             stream: self.stream.try_clone()?,
@@ -185,7 +241,7 @@ impl IpcReader {
     }
 
     pub fn recv_content_to_browser(&mut self) -> Result<Envelope<ContentToBrowser>, IpcError> {
-        let env = self.recv::<ContentToBrowser>()?;
+        let env = self.recv_content_frame_aware()?;
         validate_content_to_browser(&env.payload)?;
         Ok(env)
     }
@@ -193,13 +249,103 @@ impl IpcReader {
     pub fn try_recv_content_to_browser(
         &mut self,
     ) -> Result<Option<Envelope<ContentToBrowser>>, IpcError> {
-        match self.try_recv::<ContentToBrowser>()? {
-            Some(env) => {
-                validate_content_to_browser(&env.payload)?;
-                Ok(Some(env))
+        match self.recv_content_to_browser() {
+            Ok(env) => Ok(Some(env)),
+            Err(IpcError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(None)
             }
-            None => Ok(None),
+            Err(IpcError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(IpcError::Disconnected)
+            }
+            Err(e) => Err(e),
         }
+    }
+
+    /// Read one Content→Browser message, accepting either a JSON envelope or a
+    /// binary frame. Frames are parsed straight into a `Vec<u8>` with no base64
+    /// or intermediate body copy.
+    fn recv_content_frame_aware(&mut self) -> Result<Envelope<ContentToBrowser>, IpcError> {
+        let mut len_buf = [0u8; 4];
+        read_exact_retry(&mut self.stream, &mut len_buf)?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_MESSAGE_SIZE {
+            return Err(IpcError::TooLarge(len));
+        }
+        if len < 4 {
+            return Err(IpcError::Validation("message too short".into()));
+        }
+        // Once a header is in, finish the message without the short idle timeout.
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let result = (|| {
+            let mut prefix = [0u8; 4];
+            read_exact_retry(&mut self.stream, &mut prefix)?;
+            if prefix == FRAME_MAGIC {
+                self.recv_binary_frame(len)
+            } else {
+                let mut buf = Vec::with_capacity(len);
+                buf.extend_from_slice(&prefix);
+                buf.resize(len, 0);
+                read_exact_retry(&mut self.stream, &mut buf[4..])?;
+                let env: Envelope<ContentToBrowser> = serde_json::from_slice(&buf)?;
+                validate_envelope_meta(&env, self.expected_generation)?;
+                Ok(env)
+            }
+        })();
+        let _ = self.stream.set_read_timeout(self.read_timeout);
+        result
+    }
+
+    fn recv_binary_frame(&mut self, body_len: usize) -> Result<Envelope<ContentToBrowser>, IpcError> {
+        let mut rest = [0u8; FRAME_HEADER_LEN - 4];
+        read_exact_retry(&mut self.stream, &mut rest)?;
+        let version = u32::from_le_bytes(rest[0..4].try_into().expect("4 bytes"));
+        if version != PROTOCOL_VERSION {
+            return Err(IpcError::VersionMismatch {
+                expected: PROTOCOL_VERSION,
+                got: version,
+            });
+        }
+        let generation = u64::from_le_bytes(rest[4..12].try_into().expect("8 bytes"));
+        let request_id = u64::from_le_bytes(rest[12..20].try_into().expect("8 bytes"));
+        let sequence = u64::from_le_bytes(rest[20..28].try_into().expect("8 bytes"));
+        let tab_bytes: [u8; 16] = rest[28..44].try_into().expect("16 bytes");
+        let width = u32::from_le_bytes(rest[44..48].try_into().expect("4 bytes"));
+        let height = u32::from_le_bytes(rest[48..52].try_into().expect("4 bytes"));
+        let rgba_len = u32::from_le_bytes(rest[52..56].try_into().expect("4 bytes")) as usize;
+
+        let expected = checked_frame_bytes(width, height)?;
+        if rgba_len != expected {
+            return Err(IpcError::Validation(format!(
+                "binary frame rgba len {rgba_len} != expected {expected}"
+            )));
+        }
+        if FRAME_HEADER_LEN + rgba_len != body_len {
+            return Err(IpcError::Validation(format!(
+                "binary frame length mismatch: header+rgba {} != body {body_len}",
+                FRAME_HEADER_LEN + rgba_len
+            )));
+        }
+        let mut rgba = vec![0u8; rgba_len];
+        read_exact_retry(&mut self.stream, &mut rgba)?;
+        let env = Envelope {
+            version,
+            request_id,
+            generation,
+            sequence,
+            payload: ContentToBrowser::Frame {
+                tab_id: TabId(Uuid::from_bytes(tab_bytes)),
+                frame: FrameBuffer {
+                    width,
+                    height,
+                    rgba,
+                },
+            },
+        };
+        validate_envelope_meta(&env, self.expected_generation)?;
+        Ok(env)
     }
 }
 
@@ -466,6 +612,97 @@ mod tests {
             eprintln!(
                 "Frame IPC {w}x{h}: bytes/frame={pixels} fps≈{fps:.2} MB/s≈{mbps:.1} avg={avg:?} p95={p95:?} copies=JSON serde+socket"
             );
+        }
+    }
+
+    #[test]
+    fn binary_frame_ipc_throughput() {
+        use crate::protocol::FrameBuffer;
+        use browser_core::TabId;
+        use std::time::Instant;
+
+        let sizes = [(1280u32, 720u32), (1920, 1080), (2560, 1440)];
+        for (w, h) in sizes {
+            let pixels = (w as usize) * (h as usize) * 4;
+            let frame = FrameBuffer {
+                width: w,
+                height: h,
+                rgba: vec![0x7F; pixels],
+            };
+            let dir = tempdir().unwrap();
+            let path = dir.path().join(format!("bin{w}x{h}.sock"));
+            let listener = listen_unix(&path).unwrap();
+            let n = 5u64;
+            let client = std::thread::spawn({
+                let path = path.clone();
+                let frame = frame.clone();
+                move || {
+                    let stream = connect_unix(&path).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(60)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(60)))
+                        .unwrap();
+                    let mut wri = IpcWriter::new(stream.try_clone().unwrap());
+                    wri.generation = 1;
+                    let mut r = IpcReader::new(stream);
+                    r.expected_generation = Some(1);
+                    let mut latencies = Vec::new();
+                    let t_all = Instant::now();
+                    for i in 0..n {
+                        let t0 = Instant::now();
+                        wri.send_frame(i, 1, i + 1, TabId::new(), &frame).unwrap();
+                        let env: Envelope<BrowserToContent> = r.recv().unwrap();
+                        assert!(matches!(env.payload, BrowserToContent::Heartbeat));
+                        latencies.push(t0.elapsed());
+                    }
+                    (t_all.elapsed(), latencies)
+                }
+            });
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut r = IpcReader::new(stream.try_clone().unwrap());
+            r.expected_generation = Some(1);
+            let mut wr = IpcWriter::new(stream);
+            wr.generation = 1;
+            for _ in 0..n {
+                let env = r.recv_content_to_browser().unwrap();
+                match env.payload {
+                    ContentToBrowser::Frame { frame: got, .. } => {
+                        assert_eq!((got.width, got.height), (w, h));
+                        assert_eq!(got.rgba.len(), pixels);
+                    }
+                    other => panic!("expected binary frame, got {other:?}"),
+                }
+                wr.send(&Envelope::with_generation(
+                    env.request_id,
+                    1,
+                    BrowserToContent::Heartbeat,
+                ))
+                .unwrap();
+            }
+            let (total, latencies) = client.join().unwrap();
+            let mut sorted = latencies.clone();
+            sorted.sort();
+            let p95 = sorted[sorted.len().saturating_sub(1).min(
+                (sorted.len() as f32 * 0.95) as usize,
+            )];
+            let avg: std::time::Duration =
+                latencies.iter().copied().sum::<std::time::Duration>() / n as u32;
+            let bytes_total = pixels * n as usize;
+            let secs = total.as_secs_f64().max(1e-9);
+            let mbps = (bytes_total as f64 / (1024.0 * 1024.0)) / secs;
+            let fps = n as f64 / secs;
+            eprintln!(
+                "Binary Frame IPC {w}x{h}: bytes/frame={pixels} fps≈{fps:.2} MB/s≈{mbps:.1} avg={avg:?} p95={p95:?} (raw RGBA, no base64)"
+            );
+            assert!(avg < std::time::Duration::from_millis(200));
         }
     }
 

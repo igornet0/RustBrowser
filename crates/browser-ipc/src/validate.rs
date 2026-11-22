@@ -6,21 +6,20 @@ use crate::protocol::{
 };
 use crate::IpcError;
 
-/// Maximum framed message body (JSON). Large enough for 1920×1080 RGBA (~8 MiB)
-/// plus JSON overhead; not unlimited.
+/// Maximum framed message body (JSON or binary frame). Large enough for a
+/// 3 MP raw RGBA frame (~12 MiB) plus its 60-byte header; not unlimited.
 pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 
 /// Maximum accepted raw frame byte length (`width * height * 4`).
-pub const MAX_FRAME_BYTES: usize = 1920 * 1080 * 4 * 2; // ~16 MiB headroom (2× FHD)
+pub const MAX_FRAME_BYTES: usize = 1920 * 1080 * 4 * 2; // ~16 MiB headroom (2× FHD)
 
 pub const MAX_FRAME_WIDTH: u32 = 7680;
 pub const MAX_FRAME_HEIGHT: u32 = 4320;
 
-/// Safe pixel budget for a base64-encoded `FrameBuffer` on the JSON wire.
-/// Raw RGBA is 4 bytes/px; base64 adds ~4/3, so keep the encoded string
-/// comfortably below [`MAX_MESSAGE_SIZE`]. 3 MP ≈ 2000×1500 (covers FHD and
-/// most of a Retina viewport while still fitting in one message).
-pub const MAX_IPC_FRAME_PIXELS: u32 = 3_000_000; // ~12 MiB raw → ~16 MiB base64
+/// Safe pixel budget for one binary frame. Raw RGBA is 4 bytes/px, so 3 MP is
+/// ~12 MiB and fits in a single [`MAX_MESSAGE_SIZE`] message with headroom.
+/// 3 MP ≈ 2000×1500 (covers FHD and most of a Retina viewport).
+pub const MAX_IPC_FRAME_PIXELS: u32 = 3_000_000;
 
 /// Scale `width`×`height` down uniformly so `w*h <= MAX_IPC_FRAME_PIXELS`.
 pub fn clamp_ipc_frame_size(width: u32, height: u32) -> (u32, u32) {

@@ -1,6 +1,8 @@
 //! Framed, versioned IPC between Browser Process and Content Process.
 //!
-//! Transport: Unix domain stream (macOS/Linux). Messages are length-prefixed JSON.
+//! Transport: Unix domain stream (macOS/Linux). Control messages are
+//! length-prefixed JSON; frames are length-prefixed binary (`RBFR` magic +
+//! fixed header + raw RGBA), so pixel data never goes through base64.
 //! Do not send Servo/`WebView`/`Rc` types — only serializable protocol messages.
 
 mod protocol;
@@ -27,8 +29,10 @@ pub use protocol::{
     content_msg_tab, BrowserToContent, ContentToBrowser, CookieInfo, Envelope, FrameBuffer,
     InputEventMsg, NetworkRequestMsg, NetworkRouteMsg, PROTOCOL_VERSION,
 };
-pub use session::RemoteContentSession;
-pub use transport::{connect_unix, listen_unix, IpcError, IpcReader, IpcWriter};
+pub use session::{ContentWake, RemoteContentSession};
+pub use transport::{
+    connect_unix, listen_unix, IpcError, IpcReader, IpcWriter, FRAME_HEADER_LEN, FRAME_MAGIC,
+};
 pub use validate::{
     checked_frame_bytes, clamp_ipc_frame_size, validate_browser_to_content, validate_content_to_browser,
     validate_cookies, validate_envelope_meta, validate_frame, InboundOrder, ValidationError,

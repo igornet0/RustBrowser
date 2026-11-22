@@ -1025,6 +1025,7 @@ dependencies = [
  "browser-ipc",
  "browser-profile",
  "browser-vpn",
+ "bytemuck",
  "egui",
  "egui-winit",
  "egui_glow",
