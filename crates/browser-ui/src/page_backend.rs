@@ -28,8 +28,12 @@ const MOUSE_COALESCE: Duration = Duration::from_millis(8);
 const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(33);
 
 /// Build an egui image from Servo's premultiplied RGBA without a per-pixel
-/// conversion. `Color32` is `#[repr(C)] [u8; 4]`, so an aligned buffer can be
-/// reinterpreted in place; unaligned buffers fall back to one memcpy.
+/// conversion. When the source `Vec<u8>` happens to satisfy `Color32`'s
+/// alignment requirement, the pixels are reinterpreted in place with zero
+/// copies; otherwise the bytes are copied into a freshly-allocated, properly
+/// aligned `Vec<Color32>`. `bytemuck::cast_slice` must NOT be used for the
+/// fallback: it enforces the same alignment requirement as `cast_vec` and
+/// therefore panics with `AlignmentMismatch` on every unaligned buffer.
 fn color_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> egui::ColorImage {
     debug_assert_eq!(
         rgba.len(),
@@ -39,7 +43,7 @@ fn color_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> egui::ColorI
         if (rgba.as_ptr() as usize) % std::mem::align_of::<egui::Color32>() == 0 {
             bytemuck::cast_vec(rgba)
         } else {
-            bytemuck::cast_slice::<u8, egui::Color32>(&rgba).to_vec()
+            bytemuck::pod_collect_to_vec(&rgba)
         };
     egui::ColorImage::new([width as usize, height as usize], pixels)
 }
@@ -82,6 +86,8 @@ pub enum PageBackend {
         /// Cached egui texture per tab (version, handle) — avoids allocating a
         /// new GPU texture every frame.
         textures: HashMap<TabId, (u64, egui::TextureHandle)>,
+        /// Damage-tracked sub-rects awaiting texture upload, per tab (P1.1).
+        pending_rects: HashMap<TabId, Vec<(u32, u32, u32, u32, Vec<u8>)>>,
         last_mouse: PhysicalPosition<f64>,
         modifiers: ModifiersState,
         events: Vec<EngineEvent>,
@@ -165,6 +171,7 @@ impl PageBackend {
             frame_versions: HashMap::new(),
             frame_counter: 0,
             textures: HashMap::new(),
+            pending_rects: HashMap::new(),
             last_mouse: PhysicalPosition::new(0.0, 0.0),
             modifiers: ModifiersState::default(),
             events: Vec::new(),
@@ -267,6 +274,7 @@ impl PageBackend {
                 textures,
                 restore_sessions,
                 wake,
+                pending_rects,
                 ..
             } => {
                 if let Some(mut old) = sessions.remove(key) {
@@ -303,6 +311,7 @@ impl PageBackend {
                     nav.remove(&id);
                     frame_versions.remove(&id);
                     textures.remove(&id);
+                    pending_rects.remove(&id);
                     if *focused == Some(id) {
                         *focused = None;
                     }
@@ -323,6 +332,7 @@ impl PageBackend {
             nav,
             frame_versions,
             textures,
+            pending_rects,
             focused,
             ..
         } = self
@@ -338,6 +348,7 @@ impl PageBackend {
                 nav.remove(&id);
                 frame_versions.remove(&id);
                 textures.remove(&id);
+                pending_rects.remove(&id);
                 if *focused == Some(id) {
                     *focused = None;
                 }
@@ -352,6 +363,7 @@ impl PageBackend {
             nav,
             frame_versions,
             textures,
+            pending_rects,
             focused,
             ..
         } = self
@@ -370,6 +382,7 @@ impl PageBackend {
                 nav.remove(&id);
                 frame_versions.remove(&id);
                 textures.remove(&id);
+                pending_rects.remove(&id);
                 if *focused == Some(id) {
                     *focused = None;
                 }
@@ -651,6 +664,7 @@ impl PageBackend {
             frames,
             frame_versions,
             textures,
+            pending_rects,
             frame_uploads,
             ..
         } = self
@@ -691,11 +705,31 @@ impl PageBackend {
                         }
                     }
                     *frame_uploads = frame_uploads.wrapping_add(1);
-                    if *frame_uploads % 60 == 0 {
-                        debug!(uploads = *frame_uploads, tab = %tab, "frame texture upload");
+                }
+            }
+        }
+        // Apply damage-tracked sub-rects (P1.1) over the current texture. Each is
+        // a delta on top of the last full frame, so they only make sense once the
+        // base texture is current.
+        if let Some(rects) = pending_rects.get_mut(&tab) {
+            let apply = !rects.is_empty()
+                && textures.get(&tab).is_some_and(|(v, _)| *v == version);
+            if apply {
+                if let Some((_, tex)) = textures.get_mut(&tab) {
+                    for (x, y, w, h, rgba) in rects.drain(..) {
+                        let img = color_image_from_rgba(w, h, rgba);
+                        tex.set_partial(
+                            [x as usize, y as usize],
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        *frame_uploads = frame_uploads.wrapping_add(1);
                     }
                 }
             }
+        }
+        if *frame_uploads % 60 == 0 && *frame_uploads > 0 {
+            debug!(uploads = *frame_uploads, tab = %tab, "frame texture upload");
         }
         if let Some((_, tex)) = textures.get(&tab) {
             ui.put(
@@ -801,6 +835,7 @@ impl PageBackend {
                 focused,
                 frame_versions,
                 textures,
+                pending_rects,
                 ..
             } => {
                 let key = view_sessions
@@ -810,6 +845,7 @@ impl PageBackend {
                 nav.remove(&id.0);
                 frame_versions.remove(&id.0);
                 textures.remove(&id.0);
+                pending_rects.remove(&id.0);
                 if *focused == Some(id.0) {
                     *focused = None;
                 }
@@ -1118,6 +1154,7 @@ impl PageBackend {
                 restore_sessions,
                 frame_versions,
                 frame_counter,
+                pending_rects,
                 ..
             } => {
                 let mut all = Vec::new();
@@ -1166,7 +1203,25 @@ impl PageBackend {
                         ContentToBrowser::Frame { tab_id, frame } => {
                             *frame_counter = frame_counter.wrapping_add(1);
                             frame_versions.insert(tab_id, *frame_counter);
+                            // A new full frame invalidates any in-flight damage rects.
+                            pending_rects.remove(&tab_id);
                             frames.insert(tab_id, frame);
+                            events.push(EngineEvent::NewFrameReady {
+                                view: EngineViewId(tab_id),
+                            });
+                        }
+                        ContentToBrowser::FrameRect {
+                            tab_id,
+                            x,
+                            y,
+                            width,
+                            height,
+                            rgba,
+                        } => {
+                            pending_rects
+                                .entry(tab_id)
+                                .or_default()
+                                .push((x, y, width, height, rgba));
                             events.push(EngineEvent::NewFrameReady {
                                 view: EngineViewId(tab_id),
                             });

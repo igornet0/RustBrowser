@@ -6,7 +6,9 @@ use url::Url;
 ///
 /// v7: frames travel as binary messages (raw RGBA) and the browser acknowledges
 /// them with [`BrowserToContent::FrameAck`] for single-frame-in-flight backpressure.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// v8: adds [`ContentToBrowser::FrameRect`] — a binary sub-rect update (damage
+/// tracking) so only changed pixels cross the wire during typing/scroll/caret.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Serializable cookie record used by the session API.
 ///
@@ -285,6 +287,19 @@ pub enum ContentToBrowser {
         tab_id: TabId,
         frame: FrameBuffer,
     },
+    /// A sub-rect of a frame that changed since the previous one (damage
+    /// tracking). `x`,`y` are the top-left of the rect within the full frame;
+    /// `rgba` holds exactly `width * height * 4` bytes. The browser composites
+    /// it over its existing texture for `tab_id`.
+    FrameRect {
+        tab_id: TabId,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        #[serde(with = "crate::bytes_b64")]
+        rgba: Vec<u8>,
+    },
     ConsoleMessage {
         tab_id: TabId,
         level: String,
@@ -357,6 +372,7 @@ pub fn content_msg_tab(msg: &ContentToBrowser) -> Option<TabId> {
         | ContentToBrowser::LoadProgress { tab_id, .. }
         | ContentToBrowser::HistoryChanged { tab_id, .. }
         | ContentToBrowser::Frame { tab_id, .. }
+        | ContentToBrowser::FrameRect { tab_id, .. }
         | ContentToBrowser::ConsoleMessage { tab_id, .. }
         | ContentToBrowser::TabCrashed { tab_id, .. }
         | ContentToBrowser::ScriptResult { tab_id, .. }

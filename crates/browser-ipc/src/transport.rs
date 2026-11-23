@@ -19,6 +19,9 @@ use uuid::Uuid;
 /// both formats can share one length-prefixed stream without a type tag.
 pub const FRAME_MAGIC: [u8; 4] = *b"RBFR";
 
+/// Marks a binary frame-rect (damage-tracked sub-rect) body.
+pub const RECT_MAGIC: [u8; 4] = *b"RBRR";
+
 /// Fixed binary frame header (everything before the raw RGBA payload).
 ///
 /// ```text
@@ -26,6 +29,14 @@ pub const FRAME_MAGIC: [u8; 4] = *b"RBFR";
 ///          | tab_uuid(16) | width(4) | height(4) | rgba_len(4)
 /// ```
 pub const FRAME_HEADER_LEN: usize = 4 + 4 + 8 + 8 + 8 + 16 + 4 + 4 + 4;
+
+/// Fixed binary frame-rect header (adds origin x,y to the frame header).
+///
+/// ```text
+/// magic(4) | version(4) | generation(8) | request_id(8) | sequence(8)
+///          | tab_uuid(16) | x(4) | y(4) | width(4) | height(4) | rgba_len(4)
+/// ```
+pub const RECT_HEADER_LEN: usize = 4 + 4 + 8 + 8 + 8 + 16 + 4 + 4 + 4 + 4 + 4;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -168,6 +179,54 @@ impl IpcWriter {
         Ok(())
     }
 
+    /// Send a damage-tracked sub-rect as a binary message: fixed header + raw
+    /// RGBA for exactly the `width * height` region at origin `(x, y)`.
+    pub fn send_frame_rect(
+        &mut self,
+        request_id: u64,
+        generation: u64,
+        sequence: u64,
+        tab_id: TabId,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), IpcError> {
+        let expected = checked_frame_bytes(width, height)?;
+        if rgba.len() != expected {
+            return Err(IpcError::Validation(format!(
+                "frame rect rgba len {} != width*height*4 ({expected})",
+                rgba.len()
+            )));
+        }
+        let body_len = RECT_HEADER_LEN
+            .checked_add(rgba.len())
+            .ok_or(IpcError::TooLarge(usize::MAX))?;
+        if body_len > MAX_MESSAGE_SIZE {
+            return Err(IpcError::TooLarge(body_len));
+        }
+        let mut header = [0u8; RECT_HEADER_LEN];
+        header[0..4].copy_from_slice(&RECT_MAGIC);
+        header[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        header[8..16].copy_from_slice(&generation.to_le_bytes());
+        header[16..24].copy_from_slice(&request_id.to_le_bytes());
+        header[24..32].copy_from_slice(&sequence.to_le_bytes());
+        header[32..48].copy_from_slice(tab_id.0.as_bytes());
+        header[48..52].copy_from_slice(&x.to_le_bytes());
+        header[52..56].copy_from_slice(&y.to_le_bytes());
+        header[56..60].copy_from_slice(&width.to_le_bytes());
+        header[60..64].copy_from_slice(&height.to_le_bytes());
+        header[64..68].copy_from_slice(&(rgba.len() as u32).to_le_bytes());
+
+        let len = (body_len as u32).to_le_bytes();
+        self.stream.write_all(&len)?;
+        self.stream.write_all(&header)?;
+        self.stream.write_all(rgba)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
     pub fn try_clone_reader(&self) -> Result<IpcReader, IpcError> {
         Ok(IpcReader {
             stream: self.stream.try_clone()?,
@@ -284,6 +343,8 @@ impl IpcReader {
             read_exact_retry(&mut self.stream, &mut prefix)?;
             if prefix == FRAME_MAGIC {
                 self.recv_binary_frame(len)
+            } else if prefix == RECT_MAGIC {
+                self.recv_binary_rect(len)
             } else {
                 let mut buf = Vec::with_capacity(len);
                 buf.extend_from_slice(&prefix);
@@ -342,6 +403,58 @@ impl IpcReader {
                     height,
                     rgba,
                 },
+            },
+        };
+        validate_envelope_meta(&env, self.expected_generation)?;
+        Ok(env)
+    }
+
+    fn recv_binary_rect(&mut self, body_len: usize) -> Result<Envelope<ContentToBrowser>, IpcError> {
+        let mut rest = [0u8; RECT_HEADER_LEN - 4];
+        read_exact_retry(&mut self.stream, &mut rest)?;
+        let version = u32::from_le_bytes(rest[0..4].try_into().expect("4 bytes"));
+        if version != PROTOCOL_VERSION {
+            return Err(IpcError::VersionMismatch {
+                expected: PROTOCOL_VERSION,
+                got: version,
+            });
+        }
+        let generation = u64::from_le_bytes(rest[4..12].try_into().expect("8 bytes"));
+        let request_id = u64::from_le_bytes(rest[12..20].try_into().expect("8 bytes"));
+        let sequence = u64::from_le_bytes(rest[20..28].try_into().expect("8 bytes"));
+        let tab_bytes: [u8; 16] = rest[28..44].try_into().expect("16 bytes");
+        let x = u32::from_le_bytes(rest[44..48].try_into().expect("4 bytes"));
+        let y = u32::from_le_bytes(rest[48..52].try_into().expect("4 bytes"));
+        let width = u32::from_le_bytes(rest[52..56].try_into().expect("4 bytes"));
+        let height = u32::from_le_bytes(rest[56..60].try_into().expect("4 bytes"));
+        let rgba_len = u32::from_le_bytes(rest[60..64].try_into().expect("4 bytes")) as usize;
+
+        let expected = checked_frame_bytes(width, height)?;
+        if rgba_len != expected {
+            return Err(IpcError::Validation(format!(
+                "binary frame rect rgba len {rgba_len} != expected {expected}"
+            )));
+        }
+        if RECT_HEADER_LEN + rgba_len != body_len {
+            return Err(IpcError::Validation(format!(
+                "binary frame rect length mismatch: header+rgba {} != body {body_len}",
+                RECT_HEADER_LEN + rgba_len
+            )));
+        }
+        let mut rgba = vec![0u8; rgba_len];
+        read_exact_retry(&mut self.stream, &mut rgba)?;
+        let env = Envelope {
+            version,
+            request_id,
+            generation,
+            sequence,
+            payload: ContentToBrowser::FrameRect {
+                tab_id: TabId(Uuid::from_bytes(tab_bytes)),
+                x,
+                y,
+                width,
+                height,
+                rgba,
             },
         };
         validate_envelope_meta(&env, self.expected_generation)?;
@@ -703,6 +816,54 @@ mod tests {
                 "Binary Frame IPC {w}x{h}: bytes/frame={pixels} fps≈{fps:.2} MB/s≈{mbps:.1} avg={avg:?} p95={p95:?} (raw RGBA, no base64)"
             );
             assert!(avg < std::time::Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn binary_frame_rect_roundtrip() {
+        use browser_core::TabId;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rect.sock");
+        let listener = listen_unix(&path).unwrap();
+        let tab = TabId::new();
+        let (x, y, w, h) = (17u32, 23u32, 64u32, 32u32);
+        let pixels: Vec<u8> = (0..(w * h * 4) as usize).map(|i| (i % 251) as u8).collect();
+
+        let client = std::thread::spawn({
+            let path = path.clone();
+            let pixels = pixels.clone();
+            move || {
+                let stream = connect_unix(&path).unwrap();
+                let mut wri = IpcWriter::new(stream);
+                wri.generation = 1;
+                wri.send_frame_rect(7, 1, 42, tab, x, y, w, h, &pixels)
+                    .unwrap();
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut r = IpcReader::new(stream);
+        r.expected_generation = Some(1);
+        let env = r.recv_content_to_browser().unwrap();
+        client.join().unwrap();
+
+        assert_eq!(env.request_id, 7);
+        assert_eq!(env.generation, 1);
+        assert_eq!(env.sequence, 42);
+        match env.payload {
+            ContentToBrowser::FrameRect {
+                tab_id,
+                x: gx,
+                y: gy,
+                width: gw,
+                height: gh,
+                rgba,
+            } => {
+                assert_eq!(tab_id, tab);
+                assert_eq!((gx, gy, gw, gh), (x, y, w, h));
+                assert_eq!(rgba, pixels);
+            }
+            other => panic!("expected FrameRect, got {other:?}"),
         }
     }
 

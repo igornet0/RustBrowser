@@ -83,6 +83,80 @@ impl Shared {
     }
 }
 
+/// A classified frame update after damage tracking: either a full frame or the
+/// changed sub-rect.
+enum FrameUpdate {
+    Full(FrameBuffer),
+    Rect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+/// Bounding box `(x, y, width, height)` of pixels that differ between two
+/// equally-sized RGBA8 row-major buffers. Returns `None` when identical or the
+/// input is invalid. Row comparison short-circuits unchanged rows, so the cost
+/// is ~O(frame) worst-case but ~O(changed rows) in practice.
+fn diff_rects(prev: &[u8], cur: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || prev.len() != w * h * 4 || cur.len() != w * h * 4 {
+        return None;
+    }
+    let row = w * 4;
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    let mut min_y = usize::MAX;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let rp = &prev[y * row..(y + 1) * row];
+        let rc = &cur[y * row..(y + 1) * row];
+        if rp == rc {
+            continue;
+        }
+        let mut first: Option<usize> = None;
+        let mut last = 0usize;
+        for (x, (a, b)) in rp.chunks_exact(4).zip(rc.chunks_exact(4)).enumerate() {
+            if a != b {
+                if first.is_none() {
+                    first = Some(x);
+                }
+                last = x;
+            }
+        }
+        if let Some(f) = first {
+            min_x = min_x.min(f);
+            max_x = max_x.max(last);
+            min_y = min_y.min(y);
+            max_y = y;
+        }
+    }
+    if min_x == usize::MAX {
+        return None;
+    }
+    Some((
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    ))
+}
+
+/// Copy the `(x, y, width, height)` sub-rect out of a full RGBA buffer.
+fn extract_rect(full: &[u8], full_w: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let fw = full_w as usize;
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        let src = (y + row) * fw * 4 + x * 4;
+        out.extend_from_slice(&full[src..src + w * 4]);
+    }
+    out
+}
+
 struct Delegate {
     shared: Rc<Shared>,
     block_private_network: bool,
@@ -193,6 +267,11 @@ struct ContentRuntime {
     frame_in_flight: Option<(TabId, u64, Instant)>,
     dropped_frames: u64,
     sent_frames: u64,
+    /// Last full frame per captured tab, for damage tracking (P1.1). Only one
+    /// buffer is retained (for the most recently captured tab) to bound memory.
+    prev_frame: Option<(TabId, u32, u32, Vec<u8>)>,
+    rect_frames: u64,
+    full_frames: u64,
 }
 
 impl ContentRuntime {
@@ -282,6 +361,9 @@ impl ContentRuntime {
             frame_in_flight: None,
             dropped_frames: 0,
             sent_frames: 0,
+            prev_frame: None,
+            rect_frames: 0,
+            full_frames: 0,
         })
     }
 
@@ -326,6 +408,10 @@ impl ContentRuntime {
         }
         self.shared.network.borrow_mut().remove(&tab_id);
         self.shared.screenshot_pending.borrow_mut().remove(&tab_id);
+        // Drop the retained damage-tracking buffer if it belongs to this tab.
+        if self.prev_frame.as_ref().is_some_and(|(t, ..)| *t == tab_id) {
+            self.prev_frame = None;
+        }
         if self.focused == Some(tab_id) {
             self.focused = self.views.keys().next().copied();
         }
@@ -570,6 +656,60 @@ impl ContentRuntime {
         ))
     }
 
+    /// Damage-track the freshly captured frame against the previous one and
+    /// decide whether to send the full frame or only the changed sub-rect.
+    /// Updates `self.prev_frame` (single buffer, for the most recent tab).
+    fn classify_frame(&mut self, tab_id: TabId, frame: FrameBuffer) -> FrameUpdate {
+        let w = frame.width;
+        let h = frame.height;
+        let cur = frame.rgba;
+        let prev = self.prev_frame.take();
+        match prev {
+            Some((ptab, pw, ph, prev_rgba)) if ptab == tab_id && pw == w && ph == h => {
+                if let Some((x, y, rw, rh)) = diff_rects(&prev_rgba, &cur, w, h) {
+                    let rect_area = (rw as u64).saturating_mul(rh as u64);
+                    let full_area = (w as u64).saturating_mul(h as u64);
+                    // Only send a rect when it is clearly smaller than the whole
+                    // frame; otherwise the fixed header + fragmentation overhead
+                    // makes a full frame cheaper.
+                    if rect_area < full_area / 2 {
+                        let rgba = extract_rect(&cur, w, x, y, rw, rh);
+                        self.prev_frame = Some((tab_id, w, h, cur));
+                        self.rect_frames += 1;
+                        return FrameUpdate::Rect {
+                            x,
+                            y,
+                            width: rw,
+                            height: rh,
+                            rgba,
+                        };
+                    }
+                }
+                self.prev_frame = Some((tab_id, w, h, cur.clone()));
+                self.full_frames += 1;
+                FrameUpdate::Full(FrameBuffer {
+                    width: w,
+                    height: h,
+                    rgba: cur,
+                })
+            }
+            _ => {
+                self.prev_frame = Some((tab_id, w, h, cur.clone()));
+                self.full_frames += 1;
+                FrameUpdate::Full(FrameBuffer {
+                    width: w,
+                    height: h,
+                    rgba: cur,
+                })
+            }
+        }
+    }
+
+    /// Damage-tracking counters, for metrics.
+    fn damage_stats(&self) -> (u64, u64) {
+        (self.rect_frames, self.full_frames)
+    }
+
     fn evaluate_script(&mut self, request_id: u64, tab_id: TabId, script: String) {
         let Some(wv) = self.views.get(&tab_id) else {
             self.shared.push_reply(
@@ -734,6 +874,18 @@ pub fn run_content_process(
             writer.generation = generation;
             writer.send_frame(rid, generation, seq, tab_id, frame)
         };
+    let send_frame_rect_out = |writer: &mut IpcWriter,
+                               rid: u64,
+                               seq: u64,
+                               tab_id: TabId,
+                               x: u32,
+                               y: u32,
+                               w: u32,
+                               h: u32,
+                               rgba: &[u8]| {
+        writer.generation = generation;
+        writer.send_frame_rect(rid, generation, seq, tab_id, x, y, w, h, rgba)
+    };
 
     while running {
         runtime.spin();
@@ -822,32 +974,72 @@ pub fn run_content_process(
                     BrowserToContent::RequestFrame { tab_id } => {
                         if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
                             let raw = frame.byte_len();
-                            if raw + browser_ipc::FRAME_HEADER_LEN
-                                > browser_ipc::MAX_MESSAGE_SIZE
-                            {
-                                warn!(raw, "skip RequestFrame — would exceed IPC budget");
-                            } else {
-                                let seq = out_seq;
-                                out_seq += 1;
-                                let started = Instant::now();
-                                match send_frame_out(&mut writer, rid, seq, tab_id, &frame) {
-                                    Ok(()) => {
-                                        runtime.frame_in_flight =
-                                            Some((tab_id, seq, Instant::now()));
-                                        runtime.sent_frames += 1;
-                                        debug!(
-                                            tab = %tab_id,
-                                            bytes = raw,
-                                            readback_us = readback.as_micros() as u64,
-                                            write_us = started.elapsed().as_micros() as u64,
-                                            "frame sent (requested)"
-                                        );
+                            let update = runtime.classify_frame(tab_id, frame);
+                            match update {
+                                FrameUpdate::Rect { x, y, width, height, rgba } => {
+                                    if rgba.len() + browser_ipc::RECT_HEADER_LEN
+                                        > browser_ipc::MAX_MESSAGE_SIZE
+                                    {
+                                        warn!(raw, "skip RequestFrame rect — budget");
+                                    } else {
+                                        let seq = out_seq;
+                                        out_seq += 1;
+                                        let started = Instant::now();
+                                        match send_frame_rect_out(
+                                            &mut writer, rid, seq, tab_id, x, y, width, height,
+                                            &rgba,
+                                        ) {
+                                            Ok(()) => {
+                                                runtime.frame_in_flight =
+                                                    Some((tab_id, seq, Instant::now()));
+                                                runtime.sent_frames += 1;
+                                                debug!(
+                                                    tab = %tab_id,
+                                                    rect = %format!("{x},{y} {width}x{height}"),
+                                                    bytes = rgba.len(),
+                                                    readback_us = readback.as_micros() as u64,
+                                                    write_us = started.elapsed().as_micros() as u64,
+                                                    "frame rect sent (requested)"
+                                                );
+                                            }
+                                            Err(browser_ipc::IpcError::TooLarge(n)) => {
+                                                warn!(n, "skip oversized frame rect");
+                                            }
+                                            Err(_) => {
+                                                running = false;
+                                            }
+                                        }
                                     }
-                                    Err(browser_ipc::IpcError::TooLarge(n)) => {
-                                        warn!(n, "skip oversized frame");
-                                    }
-                                    Err(_) => {
-                                        running = false;
+                                }
+                                FrameUpdate::Full(frame) => {
+                                    if raw + browser_ipc::FRAME_HEADER_LEN
+                                        > browser_ipc::MAX_MESSAGE_SIZE
+                                    {
+                                        warn!(raw, "skip RequestFrame — would exceed IPC budget");
+                                    } else {
+                                        let seq = out_seq;
+                                        out_seq += 1;
+                                        let started = Instant::now();
+                                        match send_frame_out(&mut writer, rid, seq, tab_id, &frame) {
+                                            Ok(()) => {
+                                                runtime.frame_in_flight =
+                                                    Some((tab_id, seq, Instant::now()));
+                                                runtime.sent_frames += 1;
+                                                debug!(
+                                                    tab = %tab_id,
+                                                    bytes = raw,
+                                                    readback_us = readback.as_micros() as u64,
+                                                    write_us = started.elapsed().as_micros() as u64,
+                                                    "frame sent (requested)"
+                                                );
+                                            }
+                                            Err(browser_ipc::IpcError::TooLarge(n)) => {
+                                                warn!(n, "skip oversized frame");
+                                            }
+                                            Err(_) => {
+                                                running = false;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1009,39 +1201,75 @@ pub fn run_content_process(
                     }
                     if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
                         let raw = frame.byte_len();
-                        if raw + browser_ipc::FRAME_HEADER_LEN
-                            > browser_ipc::MAX_MESSAGE_SIZE
-                        {
-                            warn!(raw, "skip dirty frame — would exceed IPC budget");
-                        } else {
-                            next_id += 1;
-                            let seq = out_seq;
-                            out_seq += 1;
-                            let started = Instant::now();
-                            match send_frame_out(&mut writer, next_id, seq, tab_id, &frame) {
-                                Ok(()) => {
-                                    runtime.frame_in_flight =
-                                        Some((tab_id, seq, Instant::now()));
-                                    runtime.sent_frames += 1;
-                                    runtime.last_frame = Instant::now();
-                                    if runtime.sent_frames % 30 == 0 {
-                                        debug!(
-                                            tab = %tab_id,
-                                            bytes = raw,
-                                            readback_us = readback.as_micros() as u64,
-                                            write_us = started.elapsed().as_micros() as u64,
-                                            dropped = runtime.dropped_frames,
-                                            "frame sent (dirty)"
-                                        );
-                                    }
-                                }
-                                Err(browser_ipc::IpcError::TooLarge(n)) => {
-                                    warn!(n, "skip oversized dirty frame");
-                                }
-                                Err(_) => {
-                                    running = false;
+                        let update = runtime.classify_frame(tab_id, frame);
+                        next_id += 1;
+                        let seq = out_seq;
+                        out_seq += 1;
+                        let started = Instant::now();
+                        // `None` when the update exceeded the IPC budget: nothing
+                        // was written, so no ack slot is taken.
+                        let result: Option<(usize, Result<(), browser_ipc::IpcError>)> = match update {
+                            FrameUpdate::Rect { x, y, width, height, rgba } => {
+                                if rgba.len() + browser_ipc::RECT_HEADER_LEN
+                                    > browser_ipc::MAX_MESSAGE_SIZE
+                                {
+                                    warn!(raw, "skip dirty frame rect — would exceed IPC budget");
+                                    None
+                                } else {
+                                    let n = rgba.len();
+                                    Some((
+                                        n,
+                                        send_frame_rect_out(
+                                            &mut writer,
+                                            next_id,
+                                            seq,
+                                            tab_id,
+                                            x,
+                                            y,
+                                            width,
+                                            height,
+                                            &rgba,
+                                        ),
+                                    ))
                                 }
                             }
+                            FrameUpdate::Full(frame) => {
+                                if raw + browser_ipc::FRAME_HEADER_LEN
+                                    > browser_ipc::MAX_MESSAGE_SIZE
+                                {
+                                    warn!(raw, "skip dirty frame — would exceed IPC budget");
+                                    None
+                                } else {
+                                    Some((raw, send_frame_out(&mut writer, next_id, seq, tab_id, &frame)))
+                                }
+                            }
+                        };
+                        match result {
+                            Some((sent_bytes, Ok(()))) => {
+                                runtime.frame_in_flight = Some((tab_id, seq, Instant::now()));
+                                runtime.sent_frames += 1;
+                                runtime.last_frame = Instant::now();
+                                if runtime.sent_frames % 30 == 0 {
+                                    let (rects, fulls) = runtime.damage_stats();
+                                    debug!(
+                                        tab = %tab_id,
+                                        bytes = sent_bytes,
+                                        rect_frames = rects,
+                                        full_frames = fulls,
+                                        readback_us = readback.as_micros() as u64,
+                                        write_us = started.elapsed().as_micros() as u64,
+                                        dropped = runtime.dropped_frames,
+                                        "frame sent (dirty)"
+                                    );
+                                }
+                            }
+                            Some((_, Err(browser_ipc::IpcError::TooLarge(n)))) => {
+                                warn!(n, "skip oversized dirty frame");
+                            }
+                            Some((_, Err(_))) => {
+                                running = false;
+                            }
+                            None => {}
                         }
                     } else if let Ok(mut d) = runtime.shared.dirty.lock() {
                         // Paint/readback failed: retry on the next loop.
@@ -1209,6 +1437,84 @@ mod tests {
         assert_eq!(v["links"], serde_json::json!([1.0, null, true]));
         assert_eq!(v["el"]["$type"], "element");
         assert_eq!(js_value_to_json(&JSValue::Number(f64::NAN)), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn damage_diff_detects_changed_bounding_box() {
+        let (w, h) = (16u32, 8u32);
+        let mut prev = vec![0u8; (w * h * 4) as usize];
+        let mut cur = prev.clone();
+        // Paint a 3x2 block at (5, 3).
+        for y in 3..5 {
+            for x in 5..8 {
+                let i = ((y * w + x) * 4) as usize;
+                cur[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        assert_eq!(diff_rects(&prev, &cur, w, h), Some((5, 3, 3, 2)));
+
+        // Identical frames produce no damage.
+        assert_eq!(diff_rects(&prev, &prev.clone(), w, h), None);
+
+        // Different-sized buffers are rejected rather than read out of bounds.
+        assert_eq!(diff_rects(&prev, &cur[..10], w, h), None);
+
+        let rect = extract_rect(&cur, w, 5, 3, 3, 2);
+        assert_eq!(rect.len(), 3 * 2 * 4);
+        assert_eq!(&rect[0..4], &[255, 0, 0, 255]);
+        prev.fill(0);
+        assert_eq!(diff_rects(&prev, &cur, w, h), Some((5, 3, 3, 2)));
+    }
+
+    #[test]
+    fn damage_diff_merges_rows_into_one_rect() {
+        let (w, h) = (4u32, 4u32);
+        let prev = vec![0u8; (w * h * 4) as usize];
+        let mut cur = prev.clone();
+        // Pixel at (1,0) and pixel at (2,3): bounding box spans both.
+        cur[1 * 4] = 9;
+        cur[((3 * w + 2) * 4) as usize] = 9;
+        assert_eq!(diff_rects(&prev, &cur, w, h), Some((1, 0, 2, 4)));
+    }
+
+    #[test]
+    #[ignore = "perf sample; run with --ignored --nocapture"]
+    fn damage_diff_cost_sample() {
+        use std::time::Instant;
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440)] {
+            let prev = vec![0x40u8; (w * h * 4) as usize];
+            let mut cur = prev.clone();
+            // Simulate a caret/text-line change: a 40 px tall band in the middle.
+            let (rx, ry, rw, rh) = (w / 4, h / 2, w / 2, 40u32);
+            for y in ry..(ry + rh).min(h) {
+                for x in rx..(rx + rw).min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    cur[i] = 0xE0;
+                }
+            }
+            // Warm up.
+            assert!(diff_rects(&prev, &cur, w, h).is_some());
+
+            let n = 20u32;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                let d = diff_rects(&prev, &cur, w, h).unwrap();
+                let _ = extract_rect(&cur, w, d.0, d.1, d.2, d.3);
+            }
+            let per = t0.elapsed() / n;
+            let (_, _, dw, dh) = diff_rects(&prev, &cur, w, h).unwrap();
+            let saved = 1.0 - (dw as f64 * dh as f64) / (w as f64 * h as f64);
+            eprintln!(
+                "damage {w}x{h}: diff+extract {per:?}/frame, rect={dw}x{dh} ({:.1}% of frame saved)",
+                saved * 100.0
+            );
+            // Identical frame (no damage) is the cheapest path.
+            let t0 = Instant::now();
+            for _ in 0..n {
+                assert!(diff_rects(&prev, &prev, w, h).is_none());
+            }
+            eprintln!("damage {w}x{h}: no-change compare {:?}/frame", t0.elapsed() / n);
+        }
     }
 }
 

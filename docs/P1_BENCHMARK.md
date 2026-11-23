@@ -58,18 +58,68 @@ Binary throughput ≈ 745 MB/s (720p), 1.42 GB/s (1080p), 1.70 GB/s (1440p).
 | `readback_us` | content `content_runtime.rs` | Servo `read_to_image` duration per frame |
 | `write_us` | content | `send_frame` socket write duration |
 | `avg_read_us` / `bytes` | browser reader thread | rolling frame read avg (every 30 frames) |
-| `frame_uploads` | UI `page_backend.rs` | RGBA→texture uploads (every 60) |
+| `frame_uploads` | UI `page_backend.rs` | RGBA→texture uploads (full + partial rects, every 60) |
 | `dropped` | content | frames skipped while a frame is already in flight |
+| `rect_frames` / `full_frames` | content | damage-tracked sub-rects vs full frames sent |
 
 Run with `RUST_LOG=debug` to see them. `dropped` also accrues when a frame is
 skipped because the previous one has not been acked (single-frame-in-flight).
+
+## P1.1 Damage tracking (implemented)
+
+Protocol v8 adds a binary sub-rect message (`RBRR` magic, 68-byte header with
+`x,y,width,height`), so frames that only change part of the page send only the
+changed bounding box instead of the whole viewport.
+
+- **Detection**: the Content Process keeps the last captured RGBA buffer for the
+  most recently captured tab (one buffer, bounded memory). Each capture is
+  compared row-by-row; unchanged rows are rejected by `memcmp`, changed rows are
+  scanned per pixel to compute a bounding box.
+- **Policy**: a rect is sent only when its area is `< 1/2` of the full frame
+  (otherwise header/fragmentation overhead makes a full frame cheaper). A tab
+  switch or size change forces a full frame. If `read_to_image` fails the dirty
+  flag is restored and the next loop retries.
+- **Transport**: `FrameRect` travels as binary `RBRR`; it is acked exactly like a
+  full frame (same single-frame-in-flight backpressure), and ordering is per-tab
+  so a rect can never be applied over a newer full frame.
+- **UI**: `pending_rects` are composited with `TextureHandle::set_partial` on top
+  of the cached full-frame texture. A full frame clears any queued rects. No new
+  texture is allocated per rect, so the existing "release RGBA after upload"
+  memory guarantee is unchanged.
+
+Expected effect: typing, caret blink, cursor hover and small scrolls send only
+the damaged band (typically a few hundred KiB instead of 3.5–8 MiB at
+1280×720…1920×1080). New counters: `rect_frames` / `full_frames` in the
+`frame sent (dirty)` debug line.
+
+Measured diff cost (`cargo test -p browser-engine --release --lib
+damage_diff_cost_sample -- --ignored --nocapture`), synthetic 40 px changed band:
+
+| Frame | diff+extract | no-change compare | bytes saved |
+|-------|--------------|-------------------|-------------|
+| 1280×720 | 0.35 ms | 0.6 µs | 97.2 % |
+| 1920×1080 | 0.56 ms | 0.9 µs | 98.1 % |
+| 2560×1440 | 0.64 ms | 1.0 µs | 98.6 % |
+
+The diff runs in the Content Process on the same thread as `read_to_image`
+(which costs an order of magnitude more), so it does not add UI-thread work.
+
+### P0 long-load validation status
+
+`crates/browser-ipc/tests/p0_stress.rs` drives 3 tabs, rapid focus switching,
+resize and intensive scrolling through the real Content Process. It is
+`#[ignore]`d because the isolated Content Process **SIGABRTs in native
+WebRender/GL on its second `paint()`** — a pre-existing bug, not a P0/P1.1
+regression (the `paint()`/`read_to_image` path is byte-identical to the
+baseline). The first frame round-trips end-to-end through binary IPC + reader
+thread + ack, and `p1_process` covers the v8 handshake with a real process.
 
 ### GUI / process (manual checklist — still to fill locally)
 
 | Metric | Status |
 |--------|--------|
 | Browser cold start | fill locally |
-| Content startup (Hello→Ready) | integration test passes (v7); wall-clock fill locally |
+| Content startup (Hello→Ready) | integration test passes (v8); wall-clock fill locally |
 | First frame / nav→first frame | fill locally (expect dominated by Servo readback, not IPC) |
 | CPU Browser / Content | fill via Activity Monitor |
 | RAM Browser / Content | fill via Activity Monitor |
@@ -87,4 +137,10 @@ cargo test -p browser-ipc --release --lib -- --nocapture binary_frame_ipc_throug
 # real content-process isolation / handshake (needs a built binary)
 cargo build -p browser-app
 cargo test -p browser-core --test p1_process -- --ignored --nocapture
+
+# P1.1 damage diff cost (synthetic changed band)
+cargo test -p browser-engine --release --lib damage_diff_cost_sample -- --ignored --nocapture
+
+# P0 long-load stress (ignored: blocked by pre-existing content SIGABRT on 2nd paint)
+cargo test -p browser-ipc --test p0_stress -- --ignored --nocapture
 ```

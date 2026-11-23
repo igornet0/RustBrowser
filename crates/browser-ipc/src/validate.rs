@@ -269,6 +269,28 @@ pub fn validate_content_to_browser(msg: &ContentToBrowser) -> Result<(), Validat
             check_str("error", reason, MAX_STRING_LENGTH)?;
         }
         ContentToBrowser::Frame { frame, .. } => validate_frame(frame)?,
+        ContentToBrowser::FrameRect {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+            ..
+        } => {
+            let expected = checked_frame_bytes(*width, *height)?;
+            if rgba.len() != expected {
+                return Err(ValidationError::InvalidFrame(format!(
+                    "frame rect rgba len {} != width*height*4 ({expected})",
+                    rgba.len()
+                )));
+            }
+            // Origin must keep the rect inside a sane framebuffer.
+            if *x > MAX_FRAME_WIDTH || *y > MAX_FRAME_HEIGHT {
+                return Err(ValidationError::InvalidDimensions(
+                    "frame rect origin out of range".into(),
+                ));
+            }
+        }
         ContentToBrowser::Cookies { cookies } => validate_cookies(cookies)?,
         // Script results / screenshots are bounded by MAX_MESSAGE_SIZE at the transport.
         ContentToBrowser::NetworkLog { requests, .. } => {

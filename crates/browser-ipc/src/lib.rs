@@ -32,6 +32,7 @@ pub use protocol::{
 pub use session::{ContentWake, RemoteContentSession};
 pub use transport::{
     connect_unix, listen_unix, IpcError, IpcReader, IpcWriter, FRAME_HEADER_LEN, FRAME_MAGIC,
+    RECT_HEADER_LEN, RECT_MAGIC,
 };
 pub use validate::{
     checked_frame_bytes, clamp_ipc_frame_size, validate_browser_to_content, validate_content_to_browser,

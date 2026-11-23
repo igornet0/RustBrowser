@@ -256,9 +256,14 @@ impl RemoteContentSession {
                     let elapsed = t0.elapsed();
                     match msg {
                         Ok(env) => {
-                            if let ContentToBrowser::Frame { frame, .. } = &env.payload {
+                            let payload_bytes = match &env.payload {
+                                ContentToBrowser::Frame { frame, .. } => Some(frame.byte_len()),
+                                ContentToBrowser::FrameRect { rgba, .. } => Some(rgba.len()),
+                                _ => None,
+                            };
+                            if let Some(n) = payload_bytes {
                                 frames += 1;
-                                bytes += frame.byte_len() as u64;
+                                bytes += n as u64;
                                 read_time += elapsed;
                                 if frames % 30 == 0 {
                                     debug!(
@@ -472,7 +477,9 @@ impl RemoteContentSession {
                 Ok(Ok(env)) => {
                     // Acknowledge every frame we read, even if ordering drops it:
                     // otherwise Content would wait forever for a stale frame.
-                    if let ContentToBrowser::Frame { tab_id, .. } = &env.payload {
+                    if let ContentToBrowser::Frame { tab_id, .. }
+                    | ContentToBrowser::FrameRect { tab_id, .. } = &env.payload
+                    {
                         frame_acks.insert(*tab_id, env.sequence);
                     }
                     if let Err(err) = validate_content_to_browser(&env.payload) {

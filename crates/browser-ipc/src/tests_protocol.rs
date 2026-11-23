@@ -11,8 +11,8 @@ fn tab() -> TabId {
 }
 
 #[test]
-fn protocol_version_is_v7() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+fn protocol_version_is_v8() {
+    assert_eq!(PROTOCOL_VERSION, 8);
 }
 
 #[test]
