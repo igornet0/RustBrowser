@@ -11,8 +11,9 @@
 P0 replaced the JSON+base64 frame channel with a binary raw-RGBA channel and
 moved frame reading off the UI thread. This section records the transport
 numbers that changed. (The other P0 items — reader thread, backpressure, input
-coalescing, zero-copy upload, idle-wake — are structural; their effects show up
-as UI-thread responsiveness and dropped-frame counts rather than socket RTT.)
+coalescing, upload without per-pixel conversion, idle-wake — are structural; their
+effects show up as UI-thread responsiveness and dropped-frame counts rather than
+socket RTT.)
 
 ### Frame transport: before (JSON+base64) vs after (binary raw RGBA)
 

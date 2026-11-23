@@ -27,23 +27,26 @@ const MOUSE_COALESCE: Duration = Duration::from_millis(8);
 /// Window resizes are throttled to ~30 Hz with a trailing send.
 const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(33);
 
-/// Build an egui image from Servo's premultiplied RGBA without a per-pixel
-/// conversion. When the source `Vec<u8>` happens to satisfy `Color32`'s
-/// alignment requirement, the pixels are reinterpreted in place with zero
-/// copies; otherwise the bytes are copied into a freshly-allocated, properly
-/// aligned `Vec<Color32>`. `bytemuck::cast_slice` must NOT be used for the
-/// fallback: it enforces the same alignment requirement as `cast_vec` and
-/// therefore panics with `AlignmentMismatch` on every unaligned buffer.
+/// Build an egui image from Servo's premultiplied RGBA.
+///
+/// Servo's bytes map 1:1 onto `egui::Color32`, but `bytemuck::cast_vec` cannot
+/// be used here: it requires `align_of::<u8>() == align_of::<Color32>()`, which
+/// is never true (1 vs 4), so it panics with `AlignmentMismatch` regardless of
+/// the pointer's actual alignment. We reinterpret the slice instead, which only
+/// needs the runtime pointer to be aligned (true for any real `Vec` allocation)
+/// and the byte length to be a multiple of 4.
 fn color_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> egui::ColorImage {
     debug_assert_eq!(
         rgba.len(),
         (width as usize).saturating_mul(height as usize).saturating_mul(4)
     );
     let pixels: Vec<egui::Color32> =
-        if (rgba.as_ptr() as usize) % std::mem::align_of::<egui::Color32>() == 0 {
-            bytemuck::cast_vec(rgba)
-        } else {
-            bytemuck::pod_collect_to_vec(&rgba)
+        match bytemuck::try_cast_slice::<u8, egui::Color32>(&rgba) {
+            Ok(aligned) => aligned.to_vec(),
+            Err(_) => rgba
+                .chunks_exact(4)
+                .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
+                .collect(),
         };
     egui::ColorImage::new([width as usize, height as usize], pixels)
 }
@@ -1439,5 +1442,20 @@ impl PageBackend {
         if let Self::Legacy(engine) = self {
             engine.focus_page_input();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::color_image_from_rgba;
+
+    #[test]
+    fn color_image_reinterprets_rgba_bytes() {
+        // Two pixels, premultiplied RGBA, byte length a multiple of 4.
+        let rgba = vec![10, 20, 30, 40, 50, 60, 70, 80];
+        let img = color_image_from_rgba(2, 1, rgba);
+        assert_eq!(img.size, [2, 1]);
+        assert_eq!(img.pixels[0], egui::Color32::from_rgba_premultiplied(10, 20, 30, 40));
+        assert_eq!(img.pixels[1], egui::Color32::from_rgba_premultiplied(50, 60, 70, 80));
     }
 }
