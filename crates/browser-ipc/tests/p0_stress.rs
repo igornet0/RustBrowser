@@ -6,13 +6,16 @@
 //! and intensive scrolling. Fails on disconnect, protocol error, crash, or a
 //! structurally malformed frame.
 //!
-//! NOTE: this test currently cannot reach the assertion tail because the
-//! isolated Content Process SIGABRTs (signal 6) in native WebRender/GL code on
-//! its **second** paint — a pre-existing bug unrelated to P0 (the `wv.paint()`
-//! / `read_to_image` path is byte-identical before and after P0). The first
-//! frame round-trips correctly, which exercises the full binary IPC + reader
-//! thread + ack path end-to-end. Fix the rendering crash before relying on this
-//! test for long multi-tab runs.
+//! NOTE: the isolated Content Process SIGABRTs (signal 6) in native
+//! WebRender/GL on its **second** paint when this test runs outside a graphical
+//! session. The abort is raised on Apple's `com.apple.MTLCompilerConnectionQueue`
+//! with `Unable to reach MTLCompilerService ... error 141 - Reentrancy avoided`,
+//! i.e. the Metal shader compiler is unreachable from a launchd/agent context —
+//! any Metal program (even `device.makeLibrary(source:)` in Swift) fails the
+//! same way there. It is not a RustBrowser bug. The first frame round-trips
+//! correctly (which exercises the full frame IPC + reader thread + ack path
+//! end-to-end). Run this test from Terminal.app / a real desktop session for
+//! the full multi-tab run.
 
 use browser_core::TabId;
 use browser_ipc::{ContentToBrowser, InputEventMsg, RemoteContentSession};

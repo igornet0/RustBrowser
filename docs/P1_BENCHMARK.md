@@ -108,12 +108,59 @@ The diff runs in the Content Process on the same thread as `read_to_image`
 ### P0 long-load validation status
 
 `crates/browser-ipc/tests/p0_stress.rs` drives 3 tabs, rapid focus switching,
-resize and intensive scrolling through the real Content Process. It is
+resize and intensive scrolling through the real Content Process. It stays
 `#[ignore]`d because the isolated Content Process **SIGABRTs in native
-WebRender/GL on its second `paint()`** — a pre-existing bug, not a P0/P1.1
-regression (the `paint()`/`read_to_image` path is byte-identical to the
-baseline). The first frame round-trips end-to-end through binary IPC + reader
-thread + ack, and `p1_process` covers the v8 handshake with a real process.
+WebRender/GL on its second `paint()`** — see the root cause below: it is an
+environment limitation, not a RustBrowser bug. The first frame round-trips
+end-to-end (binary IPC and shared memory), and `p1_process` covers the v8
+handshake with a real process.
+
+---
+
+## Stage 1 — SIGABRT on the second `paint()`: root cause
+
+**Verdict: environment, not code.** The abort is `MTLCompilerService`
+becoming unreachable inside this non-GUI (launchd/agent) session:
+
+```text
+thread #3, queue = 'com.apple.MTLCompilerConnectionQueue'
+stop reason = abort with payload or reason
+  x0 = 18 (SIGABRT), x4 -> "Unable to reach MTLCompilerService. The process is
+  unavailable because the compiler is no longer active. Latest invalidation
+  reason: Connection init failed at lookup with error 141 - Reentrancy avoided
+  (MTLCompilerErrorFatalError)"
+```
+
+Evidence:
+
+1. `lldb` breakpoint on `abort_with_payload` in the Content Process: the abort
+   happens on Apple's `com.apple.MTLCompilerConnectionQueue`, with the Metal
+   error string as payload — no Rust panic, no unwinding.
+2. The same abort happens with the readback path disabled (`wv.paint()` only,
+   no `read_to_image`), so it is not the framebuffer/retained-buffer lifetime.
+3. An independent 10-line Swift program that only calls
+   `device.makeLibrary(source:)` aborts with the identical error in this
+   session — the shader compiler service is unavailable to *any* process
+   started from this launchd context (`launchctl print gui/$UID` also fails
+   with `141: Reentrancy avoided`).
+4. The first frame renders and is delivered (both transports), which is
+   consistent with a lazily-compiled second shader batch failing.
+
+Consequences:
+
+* Nothing in `RenderingContext` / framebuffer / thread ownership needs fixing;
+  no masking workaround was added.
+* `p0_stress` and any Servo/WebRender test must be run from a real graphical
+  session (Terminal.app / Dock / Xcode), where `MTLCompilerService` is
+  reachable. The test's doc comment now says this explicitly.
+* On such a machine, re-run:
+  `cargo test -p browser-ipc --test p0_stress -- --ignored --nocapture`.
+
+---
+
+## P1.2 — Shared-memory frame ring
+
+Design, rollout and benchmark results: [`P1_2_SHM.md`](P1_2_SHM.md).
 
 ### GUI / process (manual checklist — still to fill locally)
 
@@ -142,6 +189,15 @@ cargo test -p browser-core --test p1_process -- --ignored --nocapture
 # P1.1 damage diff cost (synthetic changed band)
 cargo test -p browser-engine --release --lib damage_diff_cost_sample -- --ignored --nocapture
 
-# P0 long-load stress (ignored: blocked by pre-existing content SIGABRT on 2nd paint)
+# P1.2 shared-memory ring correctness (unit + cross-process)
+cargo test -p browser-ipc --test shm_ring
+
+# P1.2 transport benchmark: binary IPC vs shm (release)
+cargo test -p browser-ipc --release --test p1_frame_bench -- --ignored --nocapture
+
+# P1.2 end-to-end with a real content process (needs a graphical session)
+cargo test -p browser-ipc --test p1_shm_e2e -- --ignored --nocapture
+
+# P0 long-load stress (ignored: needs a graphical session — MTLCompilerService)
 cargo test -p browser-ipc --test p0_stress -- --ignored --nocapture
 ```
