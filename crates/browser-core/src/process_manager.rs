@@ -142,6 +142,9 @@ pub struct ContentProcessManager {
     pub host_file: Option<PathBuf>,
     /// Extra flags for every spawned content process (e.g. `--automation-content`).
     pub extra_args: Vec<String>,
+    /// P1.2: POSIX shared-memory segment name passed to content as
+    /// `RUST_BROWSER_FRAME_SHM`. `None` keeps the binary IPC frame path.
+    pub frame_shm: Option<String>,
     next_request_id: u64,
     next_generation: u64,
     /// When true, scheduled restarts must not spawn.
@@ -172,6 +175,7 @@ impl ContentProcessManager {
             exe,
             host_file,
             extra_args: Vec::new(),
+            frame_shm: None,
             next_request_id: 1,
             next_generation: 1,
             shutting_down: false,
@@ -244,6 +248,9 @@ impl ContentProcessManager {
                 std::env::var("RUST_LOG").unwrap_or_else(|_| "info,browser_ipc=debug".into()),
             )
             .env("HOME", std::env::var("HOME").unwrap_or_default());
+        if let Some(name) = &self.frame_shm {
+            cmd.env("RUST_BROWSER_FRAME_SHM", name);
+        }
 
         #[cfg(target_os = "macos")]
         {

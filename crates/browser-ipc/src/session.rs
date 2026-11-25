@@ -8,13 +8,15 @@ use browser_core::{
 };
 use crate::{
     content_msg_tab, listen_unix, validate_content_to_browser, BrowserToContent, ContentToBrowser,
-    Envelope, InboundOrder, InputEventMsg, IpcError, IpcReader, IpcWriter, PROTOCOL_VERSION,
+    Envelope, FrameBuffer, InboundOrder, InputEventMsg, IpcError, IpcReader, IpcWriter,
+    PROTOCOL_VERSION,
 };
+use crate::shm::{segment_name, FrameRing, DEFAULT_SLOTS, DEFAULT_SLOT_CAPACITY};
 use std::collections::HashMap;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -50,6 +52,44 @@ impl Drop for ReaderThread {
     }
 }
 
+/// Serial number for shm segment names (one segment per content session).
+static RING_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// Create the shared-memory frame ring unless explicitly disabled.
+///
+/// `RUST_BROWSER_FRAME_SHM=0` (or `off`) keeps the v8 binary frame path.
+/// `RUST_BROWSER_FRAME_SHM_SLOTS` overrides the ring depth (2–4).
+fn create_frame_ring() -> Option<(FrameRing, String)> {
+    match std::env::var("RUST_BROWSER_FRAME_SHM").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => return None,
+        _ => {}
+    }
+    let slots = std::env::var("RUST_BROWSER_FRAME_SHM_SLOTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SLOTS);
+    let name = segment_name(
+        std::process::id(),
+        RING_SERIAL.fetch_add(1, Ordering::Relaxed),
+    );
+    match FrameRing::create(&name, slots, DEFAULT_SLOT_CAPACITY) {
+        Ok(ring) => {
+            info!(
+                name = %name,
+                slots = ring.slots(),
+                slot_bytes = ring.slot_capacity(),
+                mapped_bytes = ring.byte_len(),
+                "frame shm ring created"
+            );
+            Some((ring, name))
+        }
+        Err(err) => {
+            warn!(%err, "frame shm unavailable — using binary IPC frames");
+            None
+        }
+    }
+}
+
 pub struct RemoteContentSession {
     pub manager: ContentProcessManager,
     pub process_id: ContentProcessId,
@@ -57,6 +97,8 @@ pub struct RemoteContentSession {
     /// Background reader; parsing/base64/binary framing never runs on the UI thread.
     reader_thread: Option<ReaderThread>,
     inbound_rx: Option<mpsc::Receiver<ReaderMessage>>,
+    /// P1.2 shared-memory frame ring (browser side owns the segment name).
+    frame_ring: Option<FrameRing>,
     wake: Option<ContentWake>,
     pub pending_events: Vec<ContentToBrowser>,
     /// Replies to request/response commands (script, screenshot), keyed by `request_id`.
@@ -120,6 +162,16 @@ impl RemoteContentSession {
         let process_id = ContentProcessId::new();
         let path = manager.socket_for(process_id);
         let listener = listen_unix(&path).map_err(|e| BrowserError::Other(e.to_string()))?;
+        // P1.2: frames travel through a POSIX shared-memory ring when enabled.
+        // The segment is created before the spawn so Content can attach by name
+        // at startup; on any failure we silently keep the v8 binary path.
+        let (frame_ring, frame_shm_name) = match create_frame_ring() {
+            Some((ring, name)) => (Some(ring), Some(name)),
+            None => (None, None),
+        };
+        if let Some(name) = frame_shm_name {
+            manager.frame_shm = Some(name);
+        }
         manager.spawn_with_id(process_id)?;
         let generation = manager.generation_of(process_id).unwrap_or(1);
 
@@ -130,6 +182,7 @@ impl RemoteContentSession {
             reader_thread: None,
             inbound_rx: None,
             wake,
+            frame_ring,
             pending_events: Vec::new(),
             pending_replies: HashMap::new(),
             crash_loop_locked: false,
@@ -421,6 +474,12 @@ impl RemoteContentSession {
         self.send(BrowserToContent::RequestFrame { tab_id })
     }
 
+    /// P1.2 diagnostics: `(write, read)` ring counters when frames travel
+    /// through shared memory, `None` on the binary IPC path.
+    pub fn frame_ring_counters(&self) -> Option<(u64, u64)> {
+        self.frame_ring.as_ref().map(|ring| ring.counters())
+    }
+
     /// Start a script evaluation; poll, then fetch the answer with [`Self::take_reply`].
     pub fn evaluate_script(&mut self, tab_id: TabId, script: String) -> BrowserResult<u64> {
         self.send_with_rid(BrowserToContent::EvaluateScript { tab_id, script })
@@ -478,7 +537,8 @@ impl RemoteContentSession {
                     // Acknowledge every frame we read, even if ordering drops it:
                     // otherwise Content would wait forever for a stale frame.
                     if let ContentToBrowser::Frame { tab_id, .. }
-                    | ContentToBrowser::FrameRect { tab_id, .. } = &env.payload
+                    | ContentToBrowser::FrameRect { tab_id, .. }
+                    | ContentToBrowser::FrameReady { tab_id, .. } = &env.payload
                     {
                         frame_acks.insert(*tab_id, env.sequence);
                     }
@@ -518,7 +578,70 @@ impl RemoteContentSession {
                         }
                         _ => {}
                     }
-                    self.pending_events.push(env.payload);
+                    // Resolve the shared-memory notification into the same
+                    // payloads the binary path produces, so the UI stays
+                    // transport-agnostic.
+                    let payload = match env.payload {
+                        ContentToBrowser::FrameReady {
+                            tab_id,
+                            counter,
+                            rect,
+                            width,
+                            height,
+                            len,
+                            ..
+                        } => {
+                            let Some(ring) = self.frame_ring.as_ref() else {
+                                warn!(tab = %tab_id, "frame ready without shm ring");
+                                continue;
+                            };
+                            let mut pixels = Vec::new();
+                            match ring.take(counter, env.generation, &mut pixels) {
+                                Some(frame)
+                                    if frame.tab == tab_id
+                                        && frame.len == len as usize
+                                        && frame.width == width
+                                        && frame.height == height =>
+                                {
+                                    if rect {
+                                        ContentToBrowser::FrameRect {
+                                            tab_id,
+                                            x: frame.x,
+                                            y: frame.y,
+                                            width: frame.width,
+                                            height: frame.height,
+                                            rgba: pixels,
+                                        }
+                                    } else {
+                                        ContentToBrowser::Frame {
+                                            tab_id,
+                                            frame: FrameBuffer {
+                                                width: frame.width,
+                                                height: frame.height,
+                                                rgba: pixels,
+                                            },
+                                        }
+                                    }
+                                }
+                                Some(frame) => {
+                                    warn!(
+                                        tab = %tab_id,
+                                        counter,
+                                        got = ?frame,
+                                        "shm frame metadata mismatch — dropped"
+                                    );
+                                    continue;
+                                }
+                                None => {
+                                    // Slot reused or torn: the newer frame wins.
+                                    debug!(tab = %tab_id, counter, "stale shm frame dropped");
+                                    continue;
+                                }
+                            }
+                        }
+                        other => other,
+                    };
+                    self.pending_events.push(payload);
                 }
                 Ok(Err(IpcError::Disconnected)) => {
                     warn!("content ipc disconnected");

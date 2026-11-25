@@ -9,6 +9,7 @@ description = "Framed IPC protocol between Browser Process and Content Process"
 [dependencies]
 browser-core = { workspace = true }
 base64 = "0.22"
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

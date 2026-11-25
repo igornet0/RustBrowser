@@ -300,6 +300,26 @@ pub enum ContentToBrowser {
         #[serde(with = "crate::bytes_b64")]
         rgba: Vec<u8>,
     },
+    /// Notification that a frame (or damage rect) was published into the
+    /// shared-memory ring (P1.2). Pixels are not in the socket message; the
+    /// browser reads slot `counter % slots` from the segment it created and
+    /// verifies the generation, geometry and length below before using them.
+    ///
+    /// Additive to v8: only sent when both sides enabled the ring, so a v8
+    /// peer that never negotiates shared memory never sees this variant.
+    FrameReady {
+        tab_id: TabId,
+        /// Ring publication counter returned by `FrameRing::publish`.
+        counter: u64,
+        /// `false` = full frame, `true` = damage rect at `(x, y)`.
+        rect: bool,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        /// Payload length in bytes (`width * height * 4`).
+        len: u32,
+    },
     ConsoleMessage {
         tab_id: TabId,
         level: String,
@@ -373,6 +393,7 @@ pub fn content_msg_tab(msg: &ContentToBrowser) -> Option<TabId> {
         | ContentToBrowser::HistoryChanged { tab_id, .. }
         | ContentToBrowser::Frame { tab_id, .. }
         | ContentToBrowser::FrameRect { tab_id, .. }
+        | ContentToBrowser::FrameReady { tab_id, .. }
         | ContentToBrowser::ConsoleMessage { tab_id, .. }
         | ContentToBrowser::TabCrashed { tab_id, .. }
         | ContentToBrowser::ScriptResult { tab_id, .. }

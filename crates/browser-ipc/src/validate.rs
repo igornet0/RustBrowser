@@ -269,6 +269,34 @@ pub fn validate_content_to_browser(msg: &ContentToBrowser) -> Result<(), Validat
             check_str("error", reason, MAX_STRING_LENGTH)?;
         }
         ContentToBrowser::Frame { frame, .. } => validate_frame(frame)?,
+        ContentToBrowser::FrameReady {
+            rect,
+            x,
+            y,
+            width,
+            height,
+            len,
+            ..
+        } => {
+            let expected = checked_frame_bytes(*width, *height)?;
+            if *len as usize != expected {
+                return Err(ValidationError::InvalidFrame(format!(
+                    "frame ready len {} != width*height*4 ({expected})",
+                    len
+                )));
+            }
+            if *rect {
+                if *x > MAX_FRAME_WIDTH || *y > MAX_FRAME_HEIGHT {
+                    return Err(ValidationError::InvalidDimensions(
+                        "frame ready origin out of range".into(),
+                    ));
+                }
+            } else if *x != 0 || *y != 0 {
+                return Err(ValidationError::InvalidDimensions(
+                    "full frame ready must have zero origin".into(),
+                ));
+            }
+        }
         ContentToBrowser::FrameRect {
             x,
             y,

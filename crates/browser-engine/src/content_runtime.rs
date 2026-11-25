@@ -9,8 +9,9 @@ use browser_core::{is_private_network_url, BrowserError, BrowserResult, TabId};
 use crate::ipc_keymap::{self, parse_ipc_key};
 use browser_ipc::{
     clamp_ipc_frame_size, connect_unix, validate_browser_to_content, BrowserToContent,
-    ContentToBrowser, CookieInfo, Envelope, FrameBuffer, InputEventMsg, IpcReader, IpcWriter,
-    NetworkRequestMsg, NetworkRouteMsg, MAX_NETWORK_LOG, PROTOCOL_VERSION,
+    ContentToBrowser, CookieInfo, Envelope, FrameBuffer, FrameKind, FrameRing, InputEventMsg,
+    IpcReader, IpcWriter, NetworkRequestMsg, NetworkRouteMsg, PublishError, FRAME_HEADER_LEN,
+    MAX_NETWORK_LOG, PROTOCOL_VERSION, RECT_HEADER_LEN,
 };
 use euclid::Scale;
 use servo::{
@@ -272,6 +273,8 @@ struct ContentRuntime {
     prev_frame: Option<(TabId, u32, u32, Vec<u8>)>,
     rect_frames: u64,
     full_frames: u64,
+    /// P1.2 frame transport. `None` = binary IPC frames (v8 path).
+    frame_ring: Option<FrameRing>,
 }
 
 impl ContentRuntime {
@@ -281,6 +284,24 @@ impl ContentRuntime {
         options: ContentOptions,
     ) -> BrowserResult<Self> {
         let page_size = PhysicalSize::new(1280, 720);
+        let frame_ring = std::env::var("RUST_BROWSER_FRAME_SHM")
+            .ok()
+            .and_then(|name| match FrameRing::open(&name) {
+                Ok(ring) => {
+                    info!(
+                        name = %name,
+                        slots = ring.slots(),
+                        slot_bytes = ring.slot_capacity(),
+                        mapped_bytes = ring.byte_len(),
+                        "frame shm attached"
+                    );
+                    Some(ring)
+                }
+                Err(err) => {
+                    warn!(%err, name = %name, "frame shm attach failed — binary IPC frames");
+                    None
+                }
+            });
         let context = Rc::new(
             SoftwareRenderingContext::new(page_size)
                 .map_err(|e| BrowserError::engine(format!("SoftwareRenderingContext: {e:?}")))?,
@@ -364,6 +385,7 @@ impl ContentRuntime {
             prev_frame: None,
             rect_frames: 0,
             full_frames: 0,
+            frame_ring,
         })
     }
 
@@ -710,6 +732,116 @@ impl ContentRuntime {
         (self.rect_frames, self.full_frames)
     }
 
+    /// Transport one frame update: shared-memory ring when attached (only a
+    /// small [`ContentToBrowser::FrameReady`] notification crosses the socket),
+    /// otherwise the binary v8 frame path.
+    ///
+    /// Returns the pixel bytes moved plus the socket result, or `None` when the
+    /// update was skipped (over budget, or the ring is full — the frame is
+    /// stale by then and a newer one supersedes it).
+    fn send_update(
+        &mut self,
+        writer: &mut IpcWriter,
+        rid: u64,
+        seq: u64,
+        generation: u64,
+        tab_id: TabId,
+        update: FrameUpdate,
+    ) -> Option<(usize, Result<(), browser_ipc::IpcError>)> {
+        let (kind, x, y, width, height, bytes, rect) = match &update {
+            FrameUpdate::Full(frame) => (
+                FrameKind::Full,
+                0,
+                0,
+                frame.width,
+                frame.height,
+                frame.rgba.len(),
+                false,
+            ),
+            FrameUpdate::Rect {
+                x,
+                y,
+                width,
+                height,
+                rgba,
+            } => (FrameKind::Rect, *x, *y, *width, *height, rgba.len(), true),
+        };
+
+        if let Some(ring) = self.frame_ring.as_ref() {
+            let pixels = match &update {
+                FrameUpdate::Full(frame) => frame.rgba.as_slice(),
+                FrameUpdate::Rect { rgba, .. } => rgba.as_slice(),
+            };
+            match ring.publish(
+                generation,
+                seq,
+                kind,
+                tab_id,
+                x,
+                y,
+                width,
+                height,
+                pixels,
+                Duration::from_millis(8),
+            ) {
+                Ok(counter) => {
+                    writer.generation = generation;
+                    let msg = ContentToBrowser::FrameReady {
+                        tab_id,
+                        counter,
+                        rect,
+                        x,
+                        y,
+                        width,
+                        height,
+                        len: bytes as u32,
+                    };
+                    return Some((
+                        bytes,
+                        writer.send(&Envelope::full(rid, generation, seq, msg)),
+                    ));
+                }
+                Err(PublishError::Busy) => {
+                    // Reader is behind: dropping is cheaper than queueing an
+                    // already-stale frame.
+                    self.dropped_frames += 1;
+                    debug!(tab = %tab_id, bytes, "shm ring full — frame skipped");
+                    return None;
+                }
+                Err(PublishError::TooLarge(n)) => {
+                    warn!(n, bytes, "frame exceeds shm slot — binary fallback");
+                }
+                Err(PublishError::Poisoned(why)) => {
+                    warn!(why, "shm ring poisoned — binary fallback");
+                    self.frame_ring = None;
+                }
+            }
+        }
+
+        let header = if rect {
+            RECT_HEADER_LEN
+        } else {
+            FRAME_HEADER_LEN
+        };
+        if bytes + header > browser_ipc::MAX_MESSAGE_SIZE {
+            warn!(bytes, "skip frame — would exceed IPC budget");
+            return None;
+        }
+        let result = match update {
+            FrameUpdate::Full(frame) => {
+                writer.send_frame(rid, generation, seq, tab_id, &frame)
+            }
+            FrameUpdate::Rect {
+                x,
+                y,
+                width,
+                height,
+                rgba,
+            } => writer.send_frame_rect(rid, generation, seq, tab_id, x, y, width, height, &rgba),
+        };
+        Some((bytes, result))
+    }
+
     fn evaluate_script(&mut self, request_id: u64, tab_id: TabId, script: String) {
         let Some(wv) = self.views.get(&tab_id) else {
             self.shared.push_reply(
@@ -869,23 +1001,6 @@ pub fn run_content_process(
         writer.generation = generation;
         writer.send(&Envelope::full(rid, generation, seq, msg))
     };
-    let send_frame_out =
-        |writer: &mut IpcWriter, rid: u64, seq: u64, tab_id: TabId, frame: &FrameBuffer| {
-            writer.generation = generation;
-            writer.send_frame(rid, generation, seq, tab_id, frame)
-        };
-    let send_frame_rect_out = |writer: &mut IpcWriter,
-                               rid: u64,
-                               seq: u64,
-                               tab_id: TabId,
-                               x: u32,
-                               y: u32,
-                               w: u32,
-                               h: u32,
-                               rgba: &[u8]| {
-        writer.generation = generation;
-        writer.send_frame_rect(rid, generation, seq, tab_id, x, y, w, h, rgba)
-    };
 
     while running {
         runtime.spin();
@@ -973,75 +1088,34 @@ pub fn run_content_process(
                     }
                     BrowserToContent::RequestFrame { tab_id } => {
                         if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
-                            let raw = frame.byte_len();
                             let update = runtime.classify_frame(tab_id, frame);
-                            match update {
-                                FrameUpdate::Rect { x, y, width, height, rgba } => {
-                                    if rgba.len() + browser_ipc::RECT_HEADER_LEN
-                                        > browser_ipc::MAX_MESSAGE_SIZE
-                                    {
-                                        warn!(raw, "skip RequestFrame rect — budget");
-                                    } else {
-                                        let seq = out_seq;
-                                        out_seq += 1;
-                                        let started = Instant::now();
-                                        match send_frame_rect_out(
-                                            &mut writer, rid, seq, tab_id, x, y, width, height,
-                                            &rgba,
-                                        ) {
-                                            Ok(()) => {
-                                                runtime.frame_in_flight =
-                                                    Some((tab_id, seq, Instant::now()));
-                                                runtime.sent_frames += 1;
-                                                debug!(
-                                                    tab = %tab_id,
-                                                    rect = %format!("{x},{y} {width}x{height}"),
-                                                    bytes = rgba.len(),
-                                                    readback_us = readback.as_micros() as u64,
-                                                    write_us = started.elapsed().as_micros() as u64,
-                                                    "frame rect sent (requested)"
-                                                );
-                                            }
-                                            Err(browser_ipc::IpcError::TooLarge(n)) => {
-                                                warn!(n, "skip oversized frame rect");
-                                            }
-                                            Err(_) => {
-                                                running = false;
-                                            }
-                                        }
-                                    }
+                            let seq = out_seq;
+                            out_seq += 1;
+                            let started = Instant::now();
+                            match runtime.send_update(
+                                &mut writer,
+                                rid,
+                                seq,
+                                generation,
+                                tab_id,
+                                update,
+                            ) {
+                                Some((sent_bytes, Ok(()))) => {
+                                    runtime.frame_in_flight = Some((tab_id, seq, Instant::now()));
+                                    runtime.sent_frames += 1;
+                                    debug!(
+                                        tab = %tab_id,
+                                        bytes = sent_bytes,
+                                        readback_us = readback.as_micros() as u64,
+                                        write_us = started.elapsed().as_micros() as u64,
+                                        "frame sent (requested)"
+                                    );
                                 }
-                                FrameUpdate::Full(frame) => {
-                                    if raw + browser_ipc::FRAME_HEADER_LEN
-                                        > browser_ipc::MAX_MESSAGE_SIZE
-                                    {
-                                        warn!(raw, "skip RequestFrame — would exceed IPC budget");
-                                    } else {
-                                        let seq = out_seq;
-                                        out_seq += 1;
-                                        let started = Instant::now();
-                                        match send_frame_out(&mut writer, rid, seq, tab_id, &frame) {
-                                            Ok(()) => {
-                                                runtime.frame_in_flight =
-                                                    Some((tab_id, seq, Instant::now()));
-                                                runtime.sent_frames += 1;
-                                                debug!(
-                                                    tab = %tab_id,
-                                                    bytes = raw,
-                                                    readback_us = readback.as_micros() as u64,
-                                                    write_us = started.elapsed().as_micros() as u64,
-                                                    "frame sent (requested)"
-                                                );
-                                            }
-                                            Err(browser_ipc::IpcError::TooLarge(n)) => {
-                                                warn!(n, "skip oversized frame");
-                                            }
-                                            Err(_) => {
-                                                running = false;
-                                            }
-                                        }
-                                    }
+                                Some((_, Err(browser_ipc::IpcError::TooLarge(n)))) => {
+                                    warn!(n, "skip oversized frame");
                                 }
+                                Some((_, Err(_))) => running = false,
+                                None => {}
                             }
                         }
                     }
@@ -1200,50 +1274,21 @@ pub fn run_content_process(
                         *d = false;
                     }
                     if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
-                        let raw = frame.byte_len();
                         let update = runtime.classify_frame(tab_id, frame);
                         next_id += 1;
                         let seq = out_seq;
                         out_seq += 1;
                         let started = Instant::now();
-                        // `None` when the update exceeded the IPC budget: nothing
-                        // was written, so no ack slot is taken.
-                        let result: Option<(usize, Result<(), browser_ipc::IpcError>)> = match update {
-                            FrameUpdate::Rect { x, y, width, height, rgba } => {
-                                if rgba.len() + browser_ipc::RECT_HEADER_LEN
-                                    > browser_ipc::MAX_MESSAGE_SIZE
-                                {
-                                    warn!(raw, "skip dirty frame rect — would exceed IPC budget");
-                                    None
-                                } else {
-                                    let n = rgba.len();
-                                    Some((
-                                        n,
-                                        send_frame_rect_out(
-                                            &mut writer,
-                                            next_id,
-                                            seq,
-                                            tab_id,
-                                            x,
-                                            y,
-                                            width,
-                                            height,
-                                            &rgba,
-                                        ),
-                                    ))
-                                }
-                            }
-                            FrameUpdate::Full(frame) => {
-                                if raw + browser_ipc::FRAME_HEADER_LEN
-                                    > browser_ipc::MAX_MESSAGE_SIZE
-                                {
-                                    warn!(raw, "skip dirty frame — would exceed IPC budget");
-                                    None
-                                } else {
-                                    Some((raw, send_frame_out(&mut writer, next_id, seq, tab_id, &frame)))
-                                }
-                            }
-                        };
+                        // `None` when the update was skipped (over budget / ring
+                        // full): nothing was written, so no ack slot is taken.
+                        let result = runtime.send_update(
+                            &mut writer,
+                            next_id,
+                            seq,
+                            generation,
+                            tab_id,
+                            update,
+                        );
                         match result {
                             Some((sent_bytes, Ok(()))) => {
                                 runtime.frame_in_flight = Some((tab_id, seq, Instant::now()));

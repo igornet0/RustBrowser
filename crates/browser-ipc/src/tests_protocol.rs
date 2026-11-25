@@ -274,6 +274,82 @@ fn roundtrip_content_to_browser_frame_and_nav() {
 }
 
 #[test]
+fn roundtrip_frame_ready_notification() {
+    let tab_id = tab();
+    let msg = ContentToBrowser::FrameReady {
+        tab_id,
+        counter: 42,
+        rect: true,
+        x: 8,
+        y: 16,
+        width: 64,
+        height: 32,
+        len: 64 * 32 * 4,
+    };
+    let env = Envelope::full(2, 5, 7, msg);
+    let bytes = serde_json::to_vec(&env).unwrap();
+    let back: Envelope<ContentToBrowser> = serde_json::from_slice(&bytes).unwrap();
+    match back.payload {
+        ContentToBrowser::FrameReady {
+            tab_id: t,
+            counter,
+            rect,
+            x,
+            y,
+            width,
+            height,
+            len,
+        } => {
+            assert_eq!(t, tab_id);
+            assert_eq!(counter, 42);
+            assert!(rect);
+            assert_eq!((x, y, width, height, len), (8, 16, 64, 32, 64 * 32 * 4));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn frame_ready_validation_rejects_bad_len_and_origin() {
+    let tab_id = tab();
+    let good = ContentToBrowser::FrameReady {
+        tab_id,
+        counter: 1,
+        rect: false,
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+        len: 4 * 4 * 4,
+    };
+    assert!(crate::validate_content_to_browser(&good).is_ok());
+
+    let bad_len = ContentToBrowser::FrameReady {
+        tab_id,
+        counter: 1,
+        rect: false,
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+        len: 10,
+    };
+    assert!(crate::validate_content_to_browser(&bad_len).is_err());
+
+    let full_with_origin = ContentToBrowser::FrameReady {
+        tab_id,
+        counter: 1,
+        rect: false,
+        x: 3,
+        y: 0,
+        width: 4,
+        height: 4,
+        len: 4 * 4 * 4,
+    };
+    assert!(crate::validate_content_to_browser(&full_with_origin).is_err());
+}
+
+#[test]
 fn unknown_version_detected_by_transport_contract() {
     let mut env = Envelope::new(1, BrowserToContent::Heartbeat);
     env.version = PROTOCOL_VERSION + 100;

@@ -7,6 +7,7 @@
 
 mod protocol;
 pub mod session;
+pub mod shm;
 mod transport;
 mod validate;
 
@@ -30,6 +31,7 @@ pub use protocol::{
     InputEventMsg, NetworkRequestMsg, NetworkRouteMsg, PROTOCOL_VERSION,
 };
 pub use session::{ContentWake, RemoteContentSession};
+pub use shm::{segment_name, FrameKind, FrameRing, PublishError, ReadFrame};
 pub use transport::{
     connect_unix, listen_unix, IpcError, IpcReader, IpcWriter, FRAME_HEADER_LEN, FRAME_MAGIC,
     RECT_HEADER_LEN, RECT_MAGIC,
