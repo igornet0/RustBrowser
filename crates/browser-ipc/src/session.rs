@@ -5,8 +5,9 @@
 use crate::shm::{segment_name, FrameRing, DEFAULT_SLOTS};
 use crate::{
     content_msg_tab, listen_unix, unix_now_us, validate_content_to_browser, BrowserToContent,
-    ContentToBrowser, Envelope, FrameBuffer, FrameMetrics, InboundOrder, InputEventMsg, IpcError,
-    IpcReader, IpcWriter, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS, PROTOCOL_VERSION,
+    ContentToBrowser, Envelope, FrameBuffer, FrameMetrics, FrameTimings, InboundOrder,
+    InputEventMsg, IpcError, IpcReader, IpcWriter, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS,
+    PROTOCOL_VERSION,
 };
 use browser_core::{
     BrowserError, BrowserResult, ContentProcessId, ContentProcessManager, ContentProcessState,
@@ -113,6 +114,8 @@ pub struct RemoteContentSession {
     /// Capture timestamp of the newest resolved frame, per tab (for UI
     /// presentation latency).
     last_capture_us: HashMap<TabId, u64>,
+    /// Phase timings of the newest resolved shared-memory frame, per tab.
+    last_timings: HashMap<TabId, FrameTimings>,
     wake: Option<ContentWake>,
     pub pending_events: Vec<ContentToBrowser>,
     /// Replies to request/response commands (script, screenshot), keyed by `request_id`.
@@ -199,6 +202,7 @@ impl RemoteContentSession {
             frame_ring,
             frame_metrics: FrameMetrics::default(),
             last_capture_us: HashMap::new(),
+            last_timings: HashMap::new(),
             pending_events: Vec::new(),
             pending_replies: HashMap::new(),
             crash_loop_locked: false,
@@ -514,9 +518,17 @@ impl RemoteContentSession {
         self.last_capture_us.get(&tab).copied()
     }
 
+    /// Phase timings (paint/readback/diff/publish) of the newest resolved
+    /// shared-memory frame for `tab`. `None` on the binary fallback.
+    pub fn last_frame_timings(&self, tab: TabId) -> Option<FrameTimings> {
+        self.last_timings.get(&tab).copied()
+    }
+
     /// Clear the transport metric window (benchmark phases).
     pub fn reset_frame_metrics(&mut self) {
         self.frame_metrics.reset();
+        self.last_timings.clear();
+        self.last_capture_us.clear();
     }
 
     /// Start a script evaluation; poll, then fetch the answer with [`Self::take_reply`].
@@ -660,6 +672,7 @@ impl RemoteContentSession {
                                         self.last_capture_us
                                             .insert(tab_id, timings.captured_unix_us);
                                     }
+                                    self.last_timings.insert(tab_id, timings);
                                     if self.frame_metrics.resolved_count() % 60 == 0 {
                                         debug!(
                                             tab = %tab_id,

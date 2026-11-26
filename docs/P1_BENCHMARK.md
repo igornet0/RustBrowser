@@ -210,9 +210,10 @@ as a regression gate.
 
 Decision:
 
-* **Default stays 3 MP.** The ring itself can carry full 5K (4.2 ms for
-  2×56 MB), but CPU readback + texture upload still need GUI measurements;
-  full 5K costs ~112 MB resident for 2 slots.
+* **Default stays 3 MP.** The ring itself can carry full 5K (4.4 ms for
+  2×56 MB). First-frame readback is ~9–10 ms at 3 MP versus ~30 ms at full 5K
+  (see below), and full 5K costs ~112 MB resident for 2 slots. Texture upload
+  and steady-state FPS still need the GUI run.
 * **Opt-in, not a hard ceiling:** `RUST_BROWSER_FRAME_MAX_PIXELS=3686400`
   removes the 1440p downscale; `14745600` removes the 5120×2880 downscale.
   The Browser derives both the slot capacity and the framebuffer cap from the
@@ -223,6 +224,47 @@ Decision:
   byte reduction on sparse damage. Revisit only if the GUI run shows
   diff/publish as the bottleneck — the new `diff_us`/`publish_us` split makes
   that directly measurable.
+
+### First-frame phase cost per viewport (release, isolated Content Process)
+
+A fresh Content Process per size, resized **before** the tab is created, then
+one paint. This works in the sandboxed agent session where long runs abort
+(`MTLCompilerService` unreachable after a few paints); it measures the costs
+that scale with frame size. `paint_us` is only `WebView::paint()` (scene
+enqueue) — the render + GPU→CPU copy happens inside `read_to_image`, so
+`readback_us` dominates.
+
+Full resolution (`RUST_BROWSER_FRAME_MAX_PIXELS=14745600`):
+
+| Requested | Delivered | paint | readback | diff | publish | consume | e2e |
+|-----------|-----------|-------|----------|------|---------|---------|-----|
+| 1280×720 | 1280×720 | 19 µs | 5.05 ms | 67 µs | 0.22 ms | 0.51 ms | 6.69 ms |
+| 1920×1080 | 1920×1080 | 13 µs | 6.13 ms | 0.82 ms | 0.61 ms | 1.14 ms | 10.44 ms |
+| 2560×1440 | 2560×1440 | 16 µs | 9.57 ms | 1.21 ms | 1.05 ms | 1.88 ms | 15.26 ms |
+| 5120×2880 | 5120×2880 | 10 µs | 29.79 ms | 4.25 ms | 3.90 ms | 7.45 ms | 47.33 ms |
+
+Default 3 MP cap:
+
+| Requested | Delivered | paint | readback | diff | publish | consume | e2e |
+|-----------|-----------|-------|----------|------|---------|---------|-----|
+| 1280×720 | 1280×720 | 8 µs | 4.32 ms | 72 µs | 0.26 ms | 0.46 ms | 6.97 ms |
+| 1920×1080 | 1920×1080 | 11 µs | 6.61 ms | 0.54 ms | 0.59 ms | 1.03 ms | 10.53 ms |
+| 2560×1440 | 2309×1299 | 11 µs | 9.37 ms | 1.08 ms | 0.93 ms | 1.59 ms | 13.56 ms |
+| 5120×2880 | 2309×1299 | 10 µs | 10.21 ms | 1.10 ms | 0.87 ms | 1.28 ms | 15.53 ms |
+
+Three runs per configuration; readback varied ±25 % and the 5K e2e ranged
+47–66 ms. **The 3 MP cap cuts first-frame end-to-end from ~47 ms to ~15 ms at
+5K**, which is why it stays the default. Diff/publish together are ~1–2 ms at
+3 MP (≈10 % of e2e), so multi-rect transport is not the next bottleneck —
+readback is. Steady-state FPS, scroll and UI texture upload still require the
+egui loop.
+
+Command:
+
+```bash
+RUST_BROWSER_FRAME_MAX_PIXELS=14745600 \
+  cargo test -p browser-ipc --release --test p1_first_frame_phases -- --ignored --nocapture
+```
 
 ### End-to-end harness (needs a graphical session)
 

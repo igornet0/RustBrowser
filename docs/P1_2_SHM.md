@@ -175,6 +175,8 @@ is unlinked by its owner. No new file descriptors cross the process boundary
   publish + writer-exit survival.
 * `crates/browser-ipc/tests/p1_shm_e2e.rs` — real content process, one frame
   through the ring, metrics assertions (GUI session required).
+* `crates/browser-ipc/tests/p1_first_frame_phases.rs` — fresh Content Process
+  per viewport, one paint, phase-cost table (works without a long GUI run).
 * `crates/browser-ipc/tests/p1_e2e_metrics.rs` — 720p/1080p/1440p/5120×2880,
   3 tabs, scroll+resize, per-size FPS/e2e table (GUI session required).
 * `crates/browser-ipc/tests/p1_frame_bench.rs` — transport and adaptive-slot
@@ -188,7 +190,8 @@ is unlinked by its owner. No new file descriptors cross the process boundary
   `UiMetrics`; needs a real app run, not just the content-process test.
 * Browser/Content CPU split via Activity Monitor (the transport split is in the
   table above).
-* Readback and texture-upload cost at full 5120×2880. Transport is measured
-  (4.2 ms publish+take), but the 60 fps decision for the default 3 MP cap
-  depends on those two phases, which require Servo/WebRender.
+* Readback and texture-upload cost at full 5120×2880. First-frame readback is
+  measured (~30 ms at 5K, ~10 ms at the 3 MP cap; see `P1_BENCHMARK.md`), but
+  steady-state readback and UI texture upload still require Servo/WebRender in
+  the egui loop.
 
