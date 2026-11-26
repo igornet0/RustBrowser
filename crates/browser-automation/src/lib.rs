@@ -1095,7 +1095,12 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tower::ServiceExt;
+
+    /// Disambiguates parallel `test_router` calls: `SystemTime::now()` can
+    /// return the same value for two tests starting in the same clock tick.
+    static TEST_SERIAL: AtomicU64 = AtomicU64::new(0);
 
     /// Spawns in-process actors that answer like the real ones; no Servo needed.
     struct FakeSpawner;
@@ -1216,22 +1221,28 @@ mod tests {
     }
 
     fn test_router(token: Option<&str>) -> Router {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let serial = TEST_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let data_dir = std::env::temp_dir().join(format!(
+            "rb-test-{}-{nanos}-{serial}",
+            std::process::id()
+        ));
+        // Every test gets its own data/session/socket roots: a shared
+        // `/tmp/rb-test/sessions` makes parallel tests that use the same
+        // `acc-1` id race on the same directories.
         let spec = SessionSpec {
             exe: PathBuf::from("/bin/true"),
-            data_root: PathBuf::from("/tmp/rb-test"),
-            sessions_root: PathBuf::from("/tmp/rb-test/sessions"),
-            socket_root: PathBuf::from("/tmp/rb-test/sockets"),
+            data_root: data_dir.clone(),
+            sessions_root: data_dir.join("sessions"),
+            socket_root: data_dir.join("sockets"),
             host_file: None,
             max_tabs: 4,
             max_queue: 8,
         };
         let registry = SessionRegistry::with_spawner(spec, Arc::new(FakeSpawner));
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let data_dir =
-            std::env::temp_dir().join(format!("rb-test-{}-{nanos}", std::process::id()));
         let plugins = Arc::new(PluginRegistry::open(&data_dir.join("plugins")).unwrap());
         router(
             Arc::new(registry),
