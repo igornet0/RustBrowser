@@ -5,6 +5,7 @@
 //! fixed header + raw RGBA), so pixel data never goes through base64.
 //! Do not send Servo/`WebView`/`Rc` types — only serializable protocol messages.
 
+pub mod metrics;
 mod protocol;
 pub mod session;
 pub mod shm;
@@ -26,6 +27,10 @@ pub(crate) mod bytes_b64 {
     }
 }
 
+pub use metrics::{
+    elapsed_us, unix_now_us, FrameMetrics, FrameMetricsSnapshot, FrameTimings, LatencyStats,
+    UiMetrics, UiMetricsSnapshot,
+};
 pub use protocol::{
     content_msg_tab, BrowserToContent, ContentToBrowser, CookieInfo, Envelope, FrameBuffer,
     InputEventMsg, NetworkRequestMsg, NetworkRouteMsg, PROTOCOL_VERSION,
@@ -37,10 +42,11 @@ pub use transport::{
     RECT_HEADER_LEN, RECT_MAGIC,
 };
 pub use validate::{
-    checked_frame_bytes, clamp_ipc_frame_size, validate_browser_to_content, validate_content_to_browser,
-    validate_cookies, validate_envelope_meta, validate_frame, InboundOrder, ValidationError,
-    MAX_COOKIES, MAX_COOKIE_DOMAIN, MAX_COOKIE_NAME, MAX_COOKIE_PATH, MAX_COOKIE_SAME_SITE,
-    MAX_COOKIE_VALUE, MAX_FRAME_BYTES, MAX_FRAME_HEIGHT, MAX_FRAME_WIDTH, MAX_IPC_FRAME_PIXELS,
+    checked_frame_bytes, clamp_frame_size, clamp_ipc_frame_size, pixels_for_slot,
+    validate_browser_to_content, validate_content_to_browser, validate_cookies,
+    validate_envelope_meta, validate_frame, InboundOrder, ValidationError, MAX_COOKIES,
+    MAX_COOKIE_DOMAIN, MAX_COOKIE_NAME, MAX_COOKIE_PATH, MAX_COOKIE_SAME_SITE, MAX_COOKIE_VALUE,
+    MAX_FRAME_BYTES, MAX_FRAME_HEIGHT, MAX_FRAME_PIXELS, MAX_FRAME_WIDTH, MAX_IPC_FRAME_PIXELS,
     MAX_MESSAGE_SIZE, MAX_NETWORK_LOG, MAX_SCRIPT_LENGTH, MAX_STRING_LENGTH, MAX_URL_LENGTH,
 };
 

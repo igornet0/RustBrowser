@@ -175,6 +175,70 @@ Design, rollout and benchmark results: [`P1_2_SHM.md`](P1_2_SHM.md).
 
 ---
 
+## P1.3 — phase instrumentation and adaptive slot capacity
+
+**Date:** 2026-11-25
+**Build:** `cargo test -p browser-ipc --release` (headless transport measurements)
+
+Every shared-memory frame now reports `paint`, `readback`, `diff` and `publish`
+durations in `FrameReady`; `notify` is measured Content-side and logged locally
+(the wire copy is 0 because the write happens after the message is built).
+Binary-IPC frames carry no timings. The Browser
+records consume and capture→queue latency, and the UI records texture-upload
+and capture→upload latency. All are
+bounded histograms (1024 samples), logged at `RUST_LOG=debug`, and exposed as
+`RemoteContentSession::frame_metrics()` / `PageBackend::ui_metrics()`.
+
+### Adaptive shared-memory slots (headless, release)
+
+Slot capacity now follows `RUST_BROWSER_FRAME_MAX_PIXELS` (default 3 MP = 12 MB
+per slot) instead of a fixed 16 MiB, and the validation ceiling is
+`MAX_FRAME_BYTES = 7680×4320×4` rather than 16 MiB. mmap is demand-paged, so
+RSS follows the frames actually written, not the capacity.
+
+| Frame | Slot capacity | Mapped (2 slots) | publish+take p50 |
+|-------|---------------|------------------|------------------|
+| 1280×720 | 3.5 MiB | 7.0 MiB | 0.24 ms |
+| 1920×1080 | 7.9 MiB | 15.8 MiB | 0.50 ms |
+| 2560×1440 | 14.1 MiB | 28.1 MiB | 0.90 ms |
+| 2304×1296 (3 MP default) | 11.4 MiB | 22.8 MiB | 0.70 ms |
+| 5120×2880 (opt-in) | 56.2 MiB | 112.5 MiB | 4.4 ms |
+
+Single run per size; expect roughly ±30 % run-to-run variance (the 1280×720
+case ranged 0.18–0.40 ms across runs). Treat these as order-of-magnitude, not
+as a regression gate.
+
+Decision:
+
+* **Default stays 3 MP.** The ring itself can carry full 5K (4.2 ms for
+  2×56 MB), but CPU readback + texture upload still need GUI measurements;
+  full 5K costs ~112 MB resident for 2 slots.
+* **Opt-in, not a hard ceiling:** `RUST_BROWSER_FRAME_MAX_PIXELS=3686400`
+  removes the 1440p downscale; `14745600` removes the 5120×2880 downscale.
+  The Browser derives both the slot capacity and the framebuffer cap from the
+  same value, so Content and Browser stay consistent.
+* **Multi-rect transport is deferred.** The current single bounding box is
+  already capped at half the frame (otherwise a full frame is sent); splitting
+  into several rects would add protocol/ordering surface for at most a 2×
+  byte reduction on sparse damage. Revisit only if the GUI run shows
+  diff/publish as the bottleneck — the new `diff_us`/`publish_us` split makes
+  that directly measurable.
+
+### End-to-end harness (needs a graphical session)
+
+```bash
+cargo build -p browser-app
+cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture
+RUST_BROWSER_FRAME_SHM=0 cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture
+```
+
+The first command prints per-size frames/s, consume p50, end-to-end p50/p95 and
+stale counts for 720p/1080p/1440p/5120×2880 with three tabs, scrolling and
+resize. `RUST_LOG=debug` adds the Content-side phase split. The 5120×2880 row
+prints the delivered size next to the request, so a downscale is visible.
+
+---
+
 ## How to re-run
 
 ```bash
@@ -194,6 +258,12 @@ cargo test -p browser-ipc --test shm_ring
 
 # P1.2 transport benchmark: binary IPC vs shm (release)
 cargo test -p browser-ipc --release --test p1_frame_bench -- --ignored --nocapture
+
+# P1.3 adaptive slot sizing (headless, exact capacity incl. 5120×2880)
+cargo test -p browser-ipc --release --test p1_frame_bench p1_adaptive_slot_bench -- --ignored --nocapture
+
+# P1.3 end-to-end phase metrics: 4 viewports, 3 tabs, scroll+resize (GUI session)
+cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture
 
 # P1.2 end-to-end with a real content process (needs a graphical session)
 cargo test -p browser-ipc --test p1_shm_e2e -- --ignored --nocapture

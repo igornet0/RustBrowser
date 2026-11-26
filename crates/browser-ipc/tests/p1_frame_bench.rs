@@ -180,6 +180,7 @@ fn bench_shm(w: u32, h: u32, frames: usize) -> Stats {
                     width: w,
                     height: h,
                     len: pixels.len() as u32,
+                    timings: Default::default(),
                 },
             ))
             .expect("notify");
@@ -316,6 +317,7 @@ fn p1_frame_transport_bench() {
                     width: w,
                     height: h,
                     len: rgba.len() as u32,
+                    timings: Default::default(),
                 },
             ))
             .expect("notify");
@@ -341,4 +343,125 @@ fn p1_frame_transport_bench() {
     }
     println!("\nbackpressure (2 slots, no reader): published={ok} skipped={busy}");
     assert_eq!((ok, busy), (2, 8));
+}
+
+/// Current resident set size in MiB (macOS `ps`; `ru_maxrss` is a monotonic
+/// peak and cannot show per-configuration cost).
+fn current_rss_mb() -> f64 {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok();
+    out.and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|kb| kb / 1024.0)
+        .unwrap_or(0.0)
+}
+
+/// Publish/consume `frames` frames in one thread through a ring with an exact
+/// slot capacity; report p50 latency, mapped bytes and RSS growth.
+fn bench_exact_slots(w: u32, h: u32, frames: usize, cap: usize) -> (Duration, usize, f64) {
+    let name = segment_name(
+        std::process::id(),
+        0xC0DE_0000 + u64::from(w) + ((cap as u64) << 20),
+    );
+    let rss0 = current_rss_mb();
+    let ring = FrameRing::create(&name, 2, cap).expect("create ring");
+    let pixels = vec![0x5A; (w as usize) * (h as usize) * 4];
+    let tab = TabId::new();
+    let mut lat = Vec::with_capacity(frames);
+    let mut out = Vec::new();
+    for i in 0..frames {
+        let t = Instant::now();
+        let counter = ring
+            .publish(
+                1,
+                i as u64 + 1,
+                FrameKind::Full,
+                tab,
+                0,
+                0,
+                w,
+                h,
+                &pixels,
+                Duration::from_millis(8),
+            )
+            .expect("publish");
+        let taken = ring.take(counter, 1, &mut out).expect("take");
+        assert_eq!(taken.len, pixels.len());
+        lat.push(t.elapsed());
+    }
+    let rss_delta = current_rss_mb() - rss0;
+    let mapped = ring.byte_len();
+    lat.sort_unstable();
+    let p50 = lat[lat.len() / 2];
+    drop(ring);
+    (p50, mapped, rss_delta)
+}
+
+/// P1.3 adaptive slot sizing: exact slot capacity (pixels × 4) vs the old
+/// fixed 16 MiB slot. Headless — validates that full 5120×2880 frames fit in
+/// shared memory and quantifies the virtual/RSS trade-off.
+#[test]
+#[ignore = "benchmark: run with --ignored --nocapture"]
+fn p1_adaptive_slot_bench() {
+    let cases: [(u32, u32, usize); 5] = [
+        (1280, 720, 60),
+        (1920, 1080, 40),
+        (2560, 1440, 24),
+        (2304, 1296, 24), // 3 MP default cap
+        (5120, 2880, 8),  // full Retina (59 MB/frame)
+    ];
+    println!("\n=== P1.3 adaptive slot sizing (2 slots, exact capacity) ===");
+    println!(
+        "{:<12} {:>10} {:>10} {:>10} {:>9} {:>9} {:>10}",
+        "frame", "cap MiB", "mapped MiB", "touched MiB", "RSS +MiB", "p50 ms", "MiB/s"
+    );
+    for (w, h, frames) in cases {
+        let bytes = (w as usize) * (h as usize) * 4;
+        let (p50, mapped, rss) = bench_exact_slots(w, h, frames, bytes);
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "{:<12} {:>10.1} {:>10.1} {:>10.1} {:>9.1} {:>9.3} {:>10.0}",
+            format!("{w}x{h}"),
+            mib,
+            mapped as f64 / (1024.0 * 1024.0),
+            mib * 2.0,
+            rss,
+            p50.as_secs_f64() * 1e3,
+            (bytes as f64 * 2.0 / p50.as_secs_f64().max(1e-9)) / (1024.0 * 1024.0),
+        );
+        // The exact-capacity ring must accept the frame that the old 16 MiB
+        // cap rejected.
+        if bytes > browser_ipc::MAX_MESSAGE_SIZE {
+            assert!(mapped >= bytes * 2);
+        }
+    }
+
+    // Fixed 16 MiB slot for contrast on the sizes it can still carry.
+    println!("\n-- fixed 16 MiB slot (old layout) --");
+    for (w, h, frames) in [
+        (1280u32, 720u32, 40usize),
+        (1920, 1080, 24),
+        (2560, 1440, 12),
+    ] {
+        let bytes = (w as usize) * (h as usize) * 4;
+        let (p50, mapped, rss) = bench_exact_slots(w, h, frames, browser_ipc::MAX_MESSAGE_SIZE);
+        println!(
+            "{:<12} {:>10.1} {:>10.1} {:>10.1} {:>9.1} {:>9.3}",
+            format!("{w}x{h}"),
+            bytes as f64 / (1024.0 * 1024.0),
+            mapped as f64 / (1024.0 * 1024.0),
+            bytes as f64 * 2.0 / (1024.0 * 1024.0),
+            rss,
+            p50.as_secs_f64() * 1e3,
+        );
+    }
+    println!(
+        "\nRSS tracks touched slots (2 × frame), not capacity: mmap is demand-paged.\n\
+         Full 5K needs ~{:.0} MiB resident for 2 slots; set RUST_BROWSER_FRAME_MAX_PIXELS={} to use it.\n",
+        2.0 * (5120.0 * 2880.0 * 4.0) / (1024.0 * 1024.0),
+        5120u32 * 2880
+    );
 }

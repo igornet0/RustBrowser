@@ -2,15 +2,16 @@
 //!
 //! After P1.1 the default path never constructs `Servo` / `WebView` in the Browser process.
 
-use browser_ipc::RemoteContentSession;
+use browser_core::Route;
 use browser_core::{BrowserError, BrowserResult, TabId};
 use browser_engine::{
     BrowserEngine, EngineEvent, EngineViewId, ServoEngine, ServoEngineConfig, UiSurface,
 };
+use browser_ipc::RemoteContentSession;
 use browser_ipc::{
-    clamp_ipc_frame_size, ContentToBrowser, ContentWake, FrameBuffer, InputEventMsg,
+    clamp_frame_size, pixels_for_slot, unix_now_us, ContentToBrowser, ContentWake, FrameBuffer,
+    InputEventMsg, UiMetrics, MAX_IPC_FRAME_PIXELS,
 };
-use browser_core::Route;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +19,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{DisplayHandle, WindowHandle};
 
@@ -35,19 +38,27 @@ const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(33);
 /// the pointer's actual alignment. We reinterpret the slice instead, which only
 /// needs the runtime pointer to be aligned (true for any real `Vec` allocation)
 /// and the byte length to be a multiple of 4.
+/// Capture→presentation latency in microseconds, discarding implausible
+/// samples (wall-clock jump or a bogus peer timestamp).
+fn present_us(capture_unix_us: u64) -> Option<u64> {
+    let us = unix_now_us().saturating_sub(capture_unix_us);
+    (us < 60_000_000).then_some(us)
+}
+
 fn color_image_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> egui::ColorImage {
     debug_assert_eq!(
         rgba.len(),
-        (width as usize).saturating_mul(height as usize).saturating_mul(4)
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4)
     );
-    let pixels: Vec<egui::Color32> =
-        match bytemuck::try_cast_slice::<u8, egui::Color32>(&rgba) {
-            Ok(aligned) => aligned.to_vec(),
-            Err(_) => rgba
-                .chunks_exact(4)
-                .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
-                .collect(),
-        };
+    let pixels: Vec<egui::Color32> = match bytemuck::try_cast_slice::<u8, egui::Color32>(&rgba) {
+        Ok(aligned) => aligned.to_vec(),
+        Err(_) => rgba
+            .chunks_exact(4)
+            .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
+            .collect(),
+    };
     egui::ColorImage::new([width as usize, height as usize], pixels)
 }
 
@@ -106,6 +117,10 @@ pub enum PageBackend {
         last_viewport_sent: Instant,
         /// Number of RGBA→texture uploads (for frame metrics).
         frame_uploads: u64,
+        /// Capture timestamp (Unix µs) of the frame waiting in `frames`, per tab.
+        frame_capture_us: HashMap<TabId, u64>,
+        /// P1.3 UI-side upload / presentation metrics.
+        ui_metrics: UiMetrics,
     },
     /// Legacy/debug only (`RUST_BROWSER_CONTENT=inprocess`).
     Legacy(ServoEngine),
@@ -143,7 +158,13 @@ impl PageBackend {
             window_size.width.max(1),
             window_size.height.saturating_sub(toolbar as u32).max(1),
         );
-        let (cw, ch) = clamp_ipc_frame_size(requested.width, requested.height);
+        let (cw, ch) = {
+            let max_pixels = remote
+                .frame_slot_capacity()
+                .map(pixels_for_slot)
+                .unwrap_or(MAX_IPC_FRAME_PIXELS);
+            clamp_frame_size(requested.width, requested.height, max_pixels)
+        };
         let mut sessions = HashMap::new();
         sessions.insert(
             session_key.clone(),
@@ -185,6 +206,8 @@ impl PageBackend {
             pending_viewport_at: None,
             last_viewport_sent: Instant::now(),
             frame_uploads: 0,
+            frame_capture_us: HashMap::new(),
+            ui_metrics: UiMetrics::default(),
         })
     }
 
@@ -206,7 +229,8 @@ impl PageBackend {
         }
     }
 
-    pub fn active_session_key(&self) -> Option<&str> {        match self {
+    pub fn active_session_key(&self) -> Option<&str> {
+        match self {
             Self::Isolated { active_session, .. } => Some(active_session),
             Self::Legacy(_) => None,
         }
@@ -359,7 +383,8 @@ impl PageBackend {
         }
     }
 
-    pub fn remove_session(&mut self, key: &str) {        if let Self::Isolated {
+    pub fn remove_session(&mut self, key: &str) {
+        if let Self::Isolated {
             sessions,
             view_sessions,
             frames,
@@ -395,9 +420,12 @@ impl PageBackend {
 
     /// Restart the active session with new launch arguments (VPN proxy).
     pub fn restart_isolated(&mut self, extra_args: Vec<String>) -> BrowserResult<()> {
-        let key = self.active_session_key().map(str::to_string).ok_or_else(|| {
-            BrowserError::engine("VPN route changes require the isolated Content Process")
-        })?;
+        let key = self
+            .active_session_key()
+            .map(str::to_string)
+            .ok_or_else(|| {
+                BrowserError::engine("VPN route changes require the isolated Content Process")
+            })?;
         self.restart_isolated_with_for(&key, extra_args)
     }
 
@@ -428,9 +456,14 @@ impl PageBackend {
         new_host_file: Option<PathBuf>,
         extra_args: Vec<String>,
     ) -> BrowserResult<()> {
-        let key = self.active_session_key().map(str::to_string).ok_or_else(|| {
-            BrowserError::engine("runtime profile switching requires the isolated Content Process")
-        })?;
+        let key = self
+            .active_session_key()
+            .map(str::to_string)
+            .ok_or_else(|| {
+                BrowserError::engine(
+                    "runtime profile switching requires the isolated Content Process",
+                )
+            })?;
         self.restart_session(&key, new_content_dir, new_host_file, extra_args)
     }
 
@@ -595,7 +628,16 @@ impl PageBackend {
         };
         let req_w = requested_size.width.max(1);
         let req_h = requested_size.height.max(1);
-        let (w, h) = clamp_ipc_frame_size(req_w, req_h);
+        // P1.3: the framebuffer budget follows the shared-memory slot size when
+        // the ring is attached (opt-in larger than 3 MP), otherwise the
+        // binary-safe default.
+        let max_pixels = sessions
+            .values()
+            .filter_map(|s| s.remote.frame_slot_capacity())
+            .map(pixels_for_slot)
+            .max()
+            .unwrap_or(MAX_IPC_FRAME_PIXELS);
+        let (w, h) = clamp_frame_size(req_w, req_h, max_pixels);
         *page_size = PhysicalSize::new(w, h);
         let window_scale = if scale.is_finite() && *scale > 0.0 {
             *scale
@@ -648,6 +690,15 @@ impl PageBackend {
         }
     }
 
+    /// P1.3 UI-side metrics: texture upload time, capture→upload latency, and
+    /// full frames superseded before they were painted.
+    pub fn ui_metrics(&self) -> browser_ipc::UiMetricsSnapshot {
+        match self {
+            Self::Isolated { ui_metrics, .. } => ui_metrics.snapshot(),
+            Self::Legacy(_) => browser_ipc::UiMetricsSnapshot::default(),
+        }
+    }
+
     pub fn page_size(&self) -> PhysicalSize<u32> {
         match self {
             // Layout sync compares against the full viewport, not the capped framebuffer.
@@ -657,18 +708,15 @@ impl PageBackend {
     }
 
     /// Draw page pixels into an egui rect (isolated path). Legacy uses GL blit instead.
-    pub fn paint_page_egui(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        tab: TabId,
-    ) {
+    pub fn paint_page_egui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, tab: TabId) {
         let Self::Isolated {
             frames,
             frame_versions,
             textures,
             pending_rects,
             frame_uploads,
+            frame_capture_us,
+            ui_metrics,
             ..
         } = self
         else {
@@ -677,6 +725,8 @@ impl PageBackend {
         // Do not request_frame every egui paint — Content pushes dirty frames on its own.
         // Spamming RequestFrame on Retina stalls Content on encode and freezes loads.
         let version = frame_versions.get(&tab).copied().unwrap_or(0);
+        // Capture timestamp of the frame that produced this version (Unix µs).
+        let capture_us = frame_capture_us.get(&tab).copied();
         let cached_is_current = textures
             .get(&tab)
             .map(|(v, _)| *v == version)
@@ -692,6 +742,7 @@ impl PageBackend {
                     // Reinterpreting avoids a per-pixel multiply over the frame.
                     let rgba = std::mem::take(&mut frame.rgba);
                     let color = color_image_from_rgba(frame.width, frame.height, rgba);
+                    let upload_started = Instant::now();
                     match textures.entry(tab) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             let (cached_version, tex) = entry.get_mut();
@@ -708,6 +759,10 @@ impl PageBackend {
                         }
                     }
                     *frame_uploads = frame_uploads.wrapping_add(1);
+                    ui_metrics.note_upload(
+                        upload_started.elapsed().as_micros() as u64,
+                        capture_us.and_then(present_us),
+                    );
                 }
             }
         }
@@ -715,30 +770,36 @@ impl PageBackend {
         // a delta on top of the last full frame, so they only make sense once the
         // base texture is current.
         if let Some(rects) = pending_rects.get_mut(&tab) {
-            let apply = !rects.is_empty()
-                && textures.get(&tab).is_some_and(|(v, _)| *v == version);
+            let apply = !rects.is_empty() && textures.get(&tab).is_some_and(|(v, _)| *v == version);
             if apply {
                 if let Some((_, tex)) = textures.get_mut(&tab) {
                     for (x, y, w, h, rgba) in rects.drain(..) {
                         let img = color_image_from_rgba(w, h, rgba);
+                        let upload_started = Instant::now();
                         tex.set_partial(
                             [x as usize, y as usize],
                             img,
                             egui::TextureOptions::LINEAR,
                         );
                         *frame_uploads = frame_uploads.wrapping_add(1);
+                        ui_metrics.note_partial_upload(
+                            upload_started.elapsed().as_micros() as u64,
+                            capture_us.and_then(present_us),
+                        );
                     }
                 }
             }
         }
         if *frame_uploads % 60 == 0 && *frame_uploads > 0 {
-            debug!(uploads = *frame_uploads, tab = %tab, "frame texture upload");
+            debug!(
+                uploads = *frame_uploads,
+                tab = %tab,
+                metrics = %ui_metrics.snapshot(),
+                "frame texture upload"
+            );
         }
         if let Some((_, tex)) = textures.get(&tab) {
-            ui.put(
-                rect,
-                egui::Image::new(tex).fit_to_exact_size(rect.size()),
-            );
+            ui.put(rect, egui::Image::new(tex).fit_to_exact_size(rect.size()));
             return;
         }
         ui.painter()
@@ -812,9 +873,9 @@ impl PageBackend {
                 focused,
                 ..
             } => {
-                let session = sessions
-                    .get_mut(session_key)
-                    .ok_or_else(|| BrowserError::engine(format!("unknown session {session_key}")))?;
+                let session = sessions.get_mut(session_key).ok_or_else(|| {
+                    BrowserError::engine(format!("unknown session {session_key}"))
+                })?;
                 session.remote.create_tab(id.0, url)?;
                 view_sessions.insert(id.0, session_key.to_string());
                 if active_session == session_key {
@@ -891,10 +952,7 @@ impl PageBackend {
         }
     }
 
-    fn view_remote_mut(
-        &mut self,
-        id: EngineViewId,
-    ) -> Option<&mut RemoteContentSession> {
+    fn view_remote_mut(&mut self, id: EngineViewId) -> Option<&mut RemoteContentSession> {
         match self {
             Self::Isolated {
                 sessions,
@@ -971,9 +1029,7 @@ impl PageBackend {
                     Route::Direct => Ok(()),
                     Route::Proxy(_) => Ok(()),
                     Route::Vpn(_) | Route::Unavailable { .. } | Route::Block { .. } => Err(
-                        BrowserError::engine(
-                            "route not available for content process".to_string(),
-                        ),
+                        BrowserError::engine("route not available for content process".to_string()),
                     ),
                 }
             }
@@ -1088,10 +1144,7 @@ impl PageBackend {
                 pending_mouse,
                 last_mouse_sent,
                 ..
-            } => {
-                pending_mouse.is_some()
-                    && now.duration_since(*last_mouse_sent) >= MOUSE_COALESCE
-            }
+            } => pending_mouse.is_some() && now.duration_since(*last_mouse_sent) >= MOUSE_COALESCE,
             Self::Legacy(_) => false,
         };
         if send_mouse {
@@ -1112,7 +1165,9 @@ impl PageBackend {
                     .cloned()
                     .unwrap_or_else(|| active_session.clone());
                 if let Some(session) = sessions.get_mut(&key) {
-                    let _ = session.remote.input(tab_id, InputEventMsg::MouseMove { x, y });
+                    let _ = session
+                        .remote
+                        .input(tab_id, InputEventMsg::MouseMove { x, y });
                 }
                 *last_mouse_sent = now;
             }
@@ -1157,7 +1212,10 @@ impl PageBackend {
                 restore_sessions,
                 frame_versions,
                 frame_counter,
+                textures,
                 pending_rects,
+                frame_capture_us,
+                ui_metrics,
                 ..
             } => {
                 let mut all = Vec::new();
@@ -1204,6 +1262,21 @@ impl PageBackend {
                             });
                         }
                         ContentToBrowser::Frame { tab_id, frame } => {
+                            // A full frame that supersedes one the UI never
+                            // uploaded is a dropped presentation, not a bug.
+                            if let Some(prev) = frame_versions.get(&tab_id).copied() {
+                                let uploaded =
+                                    textures.get(&tab_id).is_some_and(|(v, _)| *v == prev);
+                                if !uploaded {
+                                    ui_metrics.note_dropped();
+                                }
+                            }
+                            if let Some(capture) = sessions
+                                .get(&key)
+                                .and_then(|s| s.remote.last_frame_capture_us(tab_id))
+                            {
+                                frame_capture_us.insert(tab_id, capture);
+                            }
                             *frame_counter = frame_counter.wrapping_add(1);
                             frame_versions.insert(tab_id, *frame_counter);
                             // A new full frame invalidates any in-flight damage rects.
@@ -1221,6 +1294,12 @@ impl PageBackend {
                             height,
                             rgba,
                         } => {
+                            if let Some(capture) = sessions
+                                .get(&key)
+                                .and_then(|s| s.remote.last_frame_capture_us(tab_id))
+                            {
+                                frame_capture_us.insert(tab_id, capture);
+                            }
                             pending_rects
                                 .entry(tab_id)
                                 .or_default()
@@ -1352,8 +1431,7 @@ impl PageBackend {
                             // latest position, and each one triggers hit-testing.
                             let now = Instant::now();
                             if now.duration_since(*last_mouse_sent) >= MOUSE_COALESCE {
-                                let _ =
-                                    remote.input(tab_id, InputEventMsg::MouseMove { x, y });
+                                let _ = remote.input(tab_id, InputEventMsg::MouseMove { x, y });
                                 *last_mouse_sent = now;
                                 *pending_mouse = None;
                             } else {
@@ -1391,16 +1469,14 @@ impl PageBackend {
                             }
                             MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                         };
-                        let _ = remote.input(
-                            tab_id,
-                            InputEventMsg::MouseWheel { x, y, dx, dy },
-                        );
+                        let _ = remote.input(tab_id, InputEventMsg::MouseWheel { x, y, dx, dy });
                     }
-                    WindowEvent::KeyboardInput { event: key_event, .. } => {
+                    WindowEvent::KeyboardInput {
+                        event: key_event, ..
+                    } => {
                         // Space is `Named(Space)` in winit but a character in
                         // `keyboard-types`; the shared encoder handles that.
-                        let Some(key) =
-                            browser_engine::encode_ipc_key(&key_event.logical_key)
+                        let Some(key) = browser_engine::encode_ipc_key(&key_event.logical_key)
                         else {
                             return;
                         };
@@ -1414,20 +1490,10 @@ impl PageBackend {
                         );
                     }
                     WindowEvent::Ime(Ime::Commit(text)) => {
-                        let _ = remote.input(
-                            tab_id,
-                            InputEventMsg::Text {
-                                text: text.clone(),
-                            },
-                        );
+                        let _ = remote.input(tab_id, InputEventMsg::Text { text: text.clone() });
                     }
                     WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                        let _ = remote.input(
-                            tab_id,
-                            InputEventMsg::Text {
-                                text: text.clone(),
-                            },
-                        );
+                        let _ = remote.input(tab_id, InputEventMsg::Text { text: text.clone() });
                     }
                     WindowEvent::Focused(true) => {
                         // Content focuses the active tab on FocusTab; no-op here.
@@ -1455,7 +1521,13 @@ mod tests {
         let rgba = vec![10, 20, 30, 40, 50, 60, 70, 80];
         let img = color_image_from_rgba(2, 1, rgba);
         assert_eq!(img.size, [2, 1]);
-        assert_eq!(img.pixels[0], egui::Color32::from_rgba_premultiplied(10, 20, 30, 40));
-        assert_eq!(img.pixels[1], egui::Color32::from_rgba_premultiplied(50, 60, 70, 80));
+        assert_eq!(
+            img.pixels[0],
+            egui::Color32::from_rgba_premultiplied(10, 20, 30, 40)
+        );
+        assert_eq!(
+            img.pixels[1],
+            egui::Color32::from_rgba_premultiplied(50, 60, 70, 80)
+        );
     }
 }

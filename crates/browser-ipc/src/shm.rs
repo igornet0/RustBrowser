@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use browser_core::TabId;
 
-use crate::validate::MAX_MESSAGE_SIZE;
+use crate::validate::{MAX_FRAME_BYTES, MAX_IPC_FRAME_PIXELS};
 
 /// Marks a shared-memory frame segment.
 pub const SHM_MAGIC: u32 = 0x4D53_4252; // "RBSM" (little-endian)
@@ -62,8 +62,10 @@ pub const SLOT_META_LEN: usize = 64;
 pub const DEFAULT_SLOTS: usize = 2;
 /// Upper bound accepted from the environment / header validation.
 pub const MAX_SLOTS: usize = 4;
-/// Default slot payload size: the largest frame the v8 socket path can carry.
-pub const DEFAULT_SLOT_CAPACITY: usize = MAX_MESSAGE_SIZE;
+/// Default slot payload size: the default 3 MP frame budget (12 MB). The
+/// Browser sizes slots from `RUST_BROWSER_FRAME_MAX_PIXELS`; this constant is
+/// the fallback for tests and callers that do not configure a budget.
+pub const DEFAULT_SLOT_CAPACITY: usize = MAX_IPC_FRAME_PIXELS as usize * 4;
 
 const OFF_MAGIC: usize = 0;
 const OFF_VERSION: usize = 4;
@@ -187,7 +189,7 @@ impl FrameRing {
             ));
         }
         let slots = slots.clamp(2, MAX_SLOTS);
-        if slot_capacity == 0 || slot_capacity > MAX_MESSAGE_SIZE {
+        if slot_capacity == 0 || slot_capacity > MAX_FRAME_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid shm slot capacity",
@@ -359,7 +361,7 @@ impl FrameRing {
         if !(2..=MAX_SLOTS).contains(&slots) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "shm slot count"));
         }
-        if cap == 0 || cap > MAX_MESSAGE_SIZE {
+        if cap == 0 || cap > MAX_FRAME_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "shm slot capacity"));
         }
         if header_len != SHM_HEADER_LEN || meta_len != SLOT_META_LEN {

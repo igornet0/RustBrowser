@@ -194,6 +194,7 @@ fn p0_prolonged_load() {
         "P0 stress OK: iterations={iters} frames={total_frames} crashes={crash_messages} elapsed={elapsed:?} ({:.0} frames/s)",
         total_frames as f64 / elapsed.as_secs_f64().max(1e-3)
     );
+    eprintln!("P1.3 transport metrics: {}", session.frame_metrics());
 
     session.shutdown();
     let _ = std::fs::remove_dir_all(&content_dir);

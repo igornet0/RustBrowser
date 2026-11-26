@@ -96,9 +96,16 @@ fn isolated_frames_arrive_via_shm() {
     }
     eprintln!("frames: full={full} rect={rect} first={first:?}");
     eprintln!("shm ring counters: {:?}", session.frame_ring_counters());
+    eprintln!("P1.3 metrics: {}", session.frame_metrics());
     assert!(
         full + rect > 0,
         "no frame arrived through the shared-memory ring"
+    );
+    let metrics = session.frame_metrics();
+    assert_eq!(
+        metrics.resolved,
+        u64::from(full + rect),
+        "every delivered frame must be counted once"
     );
     if std::env::var("RUST_BROWSER_FRAME_SHM").as_deref() != Ok("0") {
         let (write, read) = session
@@ -106,5 +113,9 @@ fn isolated_frames_arrive_via_shm() {
             .expect("shared-memory ring must be attached");
         assert!(write > 0, "content never published into the ring");
         assert_eq!(write, read, "ring must be fully consumed");
+        assert!(
+            metrics.e2e_samples > 0,
+            "shared-memory frames must carry capture timestamps"
+        );
     }
 }

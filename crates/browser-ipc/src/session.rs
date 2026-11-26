@@ -2,16 +2,16 @@
 //!
 //! Shared by the desktop UI and the headless automation server.
 
+use crate::shm::{segment_name, FrameRing, DEFAULT_SLOTS};
+use crate::{
+    content_msg_tab, listen_unix, unix_now_us, validate_content_to_browser, BrowserToContent,
+    ContentToBrowser, Envelope, FrameBuffer, FrameMetrics, InboundOrder, InputEventMsg, IpcError,
+    IpcReader, IpcWriter, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS, PROTOCOL_VERSION,
+};
 use browser_core::{
     BrowserError, BrowserResult, ContentProcessId, ContentProcessManager, ContentProcessState,
     RestartDecision, TabId,
 };
-use crate::{
-    content_msg_tab, listen_unix, validate_content_to_browser, BrowserToContent, ContentToBrowser,
-    Envelope, FrameBuffer, InboundOrder, InputEventMsg, IpcError, IpcReader, IpcWriter,
-    PROTOCOL_VERSION,
-};
-use crate::shm::{segment_name, FrameRing, DEFAULT_SLOTS, DEFAULT_SLOT_CAPACITY};
 use std::collections::HashMap;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -59,6 +59,8 @@ static RING_SERIAL: AtomicU64 = AtomicU64::new(1);
 ///
 /// `RUST_BROWSER_FRAME_SHM=0` (or `off`) keeps the v8 binary frame path.
 /// `RUST_BROWSER_FRAME_SHM_SLOTS` overrides the ring depth (2–4).
+/// `RUST_BROWSER_FRAME_MAX_PIXELS` sizes the slots (default 3 MP = 12 MB each;
+/// up to `MAX_FRAME_PIXELS`, e.g. 14745600 for full 5120×2880).
 fn create_frame_ring() -> Option<(FrameRing, String)> {
     match std::env::var("RUST_BROWSER_FRAME_SHM").as_deref() {
         Ok("0") | Ok("off") | Ok("false") => return None,
@@ -68,16 +70,23 @@ fn create_frame_ring() -> Option<(FrameRing, String)> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_SLOTS);
+    let max_pixels = std::env::var("RUST_BROWSER_FRAME_MAX_PIXELS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(MAX_IPC_FRAME_PIXELS)
+        .clamp(1, MAX_FRAME_PIXELS);
+    let slot_bytes = max_pixels as usize * 4;
     let name = segment_name(
         std::process::id(),
         RING_SERIAL.fetch_add(1, Ordering::Relaxed),
     );
-    match FrameRing::create(&name, slots, DEFAULT_SLOT_CAPACITY) {
+    match FrameRing::create(&name, slots, slot_bytes) {
         Ok(ring) => {
             info!(
                 name = %name,
                 slots = ring.slots(),
                 slot_bytes = ring.slot_capacity(),
+                max_pixels,
                 mapped_bytes = ring.byte_len(),
                 "frame shm ring created"
             );
@@ -99,6 +108,11 @@ pub struct RemoteContentSession {
     inbound_rx: Option<mpsc::Receiver<ReaderMessage>>,
     /// P1.2 shared-memory frame ring (browser side owns the segment name).
     frame_ring: Option<FrameRing>,
+    /// P1.3 frame transport metrics (consume + end-to-end latency, stale slots).
+    frame_metrics: FrameMetrics,
+    /// Capture timestamp of the newest resolved frame, per tab (for UI
+    /// presentation latency).
+    last_capture_us: HashMap<TabId, u64>,
     wake: Option<ContentWake>,
     pub pending_events: Vec<ContentToBrowser>,
     /// Replies to request/response commands (script, screenshot), keyed by `request_id`.
@@ -183,6 +197,8 @@ impl RemoteContentSession {
             inbound_rx: None,
             wake,
             frame_ring,
+            frame_metrics: FrameMetrics::default(),
+            last_capture_us: HashMap::new(),
             pending_events: Vec::new(),
             pending_replies: HashMap::new(),
             crash_loop_locked: false,
@@ -206,9 +222,7 @@ impl RemoteContentSession {
         let (stream, _) = listener
             .accept()
             .map_err(|e| BrowserError::Other(format!("accept content: {e}")))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         let kick = stream
             .try_clone()
             .map_err(|e| BrowserError::Other(e.to_string()))?;
@@ -321,7 +335,8 @@ impl RemoteContentSession {
                                 if frames % 30 == 0 {
                                     debug!(
                                         frames,
-                                        avg_read_us = (read_time.as_micros() / frames as u128) as u64,
+                                        avg_read_us =
+                                            (read_time.as_micros() / frames as u128) as u64,
                                         bytes,
                                         "frame ipc read"
                                     );
@@ -480,6 +495,30 @@ impl RemoteContentSession {
         self.frame_ring.as_ref().map(|ring| ring.counters())
     }
 
+    /// Bytes per shared-memory slot when the ring is attached. The UI uses it
+    /// to derive the framebuffer pixel budget (P1.3 adaptive sizing).
+    pub fn frame_slot_capacity(&self) -> Option<usize> {
+        self.frame_ring.as_ref().map(|ring| ring.slot_capacity())
+    }
+
+    /// P1.3 transport metrics: resolved frames, stale/mismatched notifications,
+    /// FPS, consume and end-to-end (capture→resolve) latencies.
+    pub fn frame_metrics(&self) -> crate::FrameMetricsSnapshot {
+        self.frame_metrics.snapshot()
+    }
+
+    /// Capture timestamp (Unix microseconds) of the newest resolved frame for
+    /// `tab`. The UI subtracts it from the upload time to get presentation
+    /// latency.
+    pub fn last_frame_capture_us(&self, tab: TabId) -> Option<u64> {
+        self.last_capture_us.get(&tab).copied()
+    }
+
+    /// Clear the transport metric window (benchmark phases).
+    pub fn reset_frame_metrics(&mut self) {
+        self.frame_metrics.reset();
+    }
+
     /// Start a script evaluation; poll, then fetch the answer with [`Self::take_reply`].
     pub fn evaluate_script(&mut self, tab_id: TabId, script: String) -> BrowserResult<u64> {
         self.send_with_rid(BrowserToContent::EvaluateScript { tab_id, script })
@@ -589,6 +628,7 @@ impl RemoteContentSession {
                             width,
                             height,
                             len,
+                            timings,
                             ..
                         } => {
                             let Some(ring) = self.frame_ring.as_ref() else {
@@ -596,13 +636,41 @@ impl RemoteContentSession {
                                 continue;
                             };
                             let mut pixels = Vec::new();
-                            match ring.take(counter, env.generation, &mut pixels) {
+                            let take_started = Instant::now();
+                            let taken = ring.take(counter, env.generation, &mut pixels);
+                            let take_us = take_started.elapsed().as_micros() as u64;
+                            match taken {
                                 Some(frame)
                                     if frame.tab == tab_id
                                         && frame.len == len as usize
                                         && frame.width == width
                                         && frame.height == height =>
                                 {
+                                    let e2e = if timings.captured_unix_us == 0 {
+                                        None
+                                    } else {
+                                        let us =
+                                            unix_now_us().saturating_sub(timings.captured_unix_us);
+                                        // A clock jump or a bogus peer timestamp
+                                        // must not poison the percentiles.
+                                        (us < 60_000_000).then_some(us)
+                                    };
+                                    self.frame_metrics.note_resolved(Some(take_us), e2e);
+                                    if timings.captured_unix_us != 0 {
+                                        self.last_capture_us
+                                            .insert(tab_id, timings.captured_unix_us);
+                                    }
+                                    if self.frame_metrics.resolved_count() % 60 == 0 {
+                                        debug!(
+                                            tab = %tab_id,
+                                            metrics = %self.frame_metrics.snapshot(),
+                                            paint_us = timings.paint_us,
+                                            readback_us = timings.readback_us,
+                                            diff_us = timings.diff_us,
+                                            publish_us = timings.publish_us,
+                                            "frame metrics"
+                                        );
+                                    }
                                     if rect {
                                         ContentToBrowser::FrameRect {
                                             tab_id,
@@ -624,6 +692,7 @@ impl RemoteContentSession {
                                     }
                                 }
                                 Some(frame) => {
+                                    self.frame_metrics.note_mismatched();
                                     warn!(
                                         tab = %tab_id,
                                         counter,
@@ -634,12 +703,24 @@ impl RemoteContentSession {
                                 }
                                 None => {
                                     // Slot reused or torn: the newer frame wins.
+                                    self.frame_metrics.note_stale();
                                     debug!(tab = %tab_id, counter, "stale shm frame dropped");
                                     continue;
                                 }
                             }
                         }
-                        other => other,
+                        other => {
+                            // Binary fallback: no in-process consume
+                            // measurement and no capture timestamp in the v8
+                            // frame header.
+                            if matches!(
+                                other,
+                                ContentToBrowser::Frame { .. } | ContentToBrowser::FrameRect { .. }
+                            ) {
+                                self.frame_metrics.note_resolved(None, None);
+                            }
+                            other
+                        }
                     };
                     self.pending_events.push(payload);
                 }
@@ -872,7 +953,10 @@ impl RemoteContentSession {
 
     pub fn needs_tab_restore(&self) -> bool {
         matches!(
-            self.manager.processes.get(&self.process_id).map(|h| &h.state),
+            self.manager
+                .processes
+                .get(&self.process_id)
+                .map(|h| &h.state),
             Some(ContentProcessState::Ready | ContentProcessState::Running)
         ) && self.restart_after.is_none()
             && self.writer.is_some()

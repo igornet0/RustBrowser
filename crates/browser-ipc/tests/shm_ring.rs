@@ -285,3 +285,15 @@ fn ring_soak_no_torn_frames() {
     assert!(published > 0 && consumed > 0);
     assert!(consumed <= published);
 }
+
+/// P1.3: the ring must accept frames larger than the binary socket ceiling.
+/// Full 5120×2880 is ~56 MiB per slot, > the 16 MiB `MAX_MESSAGE_SIZE`.
+#[test]
+fn accepts_slot_capacity_above_socket_limit() {
+    let cap: usize = 5120 * 2880 * 4;
+    assert!(cap > browser_ipc::MAX_MESSAGE_SIZE);
+    let name = unique_name("bigslot");
+    let ring = FrameRing::create(&name, 2, cap).expect("create big ring");
+    assert_eq!(ring.slot_capacity(), cap);
+    assert_eq!(ring.slots(), 2);
+}

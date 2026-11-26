@@ -11,28 +11,53 @@ use crate::IpcError;
 pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 
 /// Maximum accepted raw frame byte length (`width * height * 4`).
-pub const MAX_FRAME_BYTES: usize = 1920 * 1080 * 4 * 2; // ~16 MiB headroom (2× FHD)
+///
+/// This is the validation ceiling for any frame, including shared-memory
+/// frames, which do not pass through [`MAX_MESSAGE_SIZE`]. The ring allocates
+/// slots lazily (mmap is demand-paged), so a high ceiling costs virtual address
+/// space, not resident memory. The *effective* budget is
+/// [`MAX_IPC_FRAME_PIXELS`] (binary path) or the ring's slot capacity (P1.3,
+/// `RUST_BROWSER_FRAME_MAX_PIXELS`).
+pub const MAX_FRAME_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
 
 pub const MAX_FRAME_WIDTH: u32 = 7680;
 pub const MAX_FRAME_HEIGHT: u32 = 4320;
 
+/// Absolute pixel ceiling for one frame (`MAX_FRAME_WIDTH × MAX_FRAME_HEIGHT`).
+pub const MAX_FRAME_PIXELS: u32 = MAX_FRAME_WIDTH * MAX_FRAME_HEIGHT;
+
 /// Safe pixel budget for one binary frame. Raw RGBA is 4 bytes/px, so 3 MP is
 /// ~12 MiB and fits in a single [`MAX_MESSAGE_SIZE`] message with headroom.
 /// 3 MP ≈ 2000×1500 (covers FHD and most of a Retina viewport).
+///
+/// This is the default cap because CPU readback + copy cannot sustain 60 fps on
+/// a full 5K frame; a larger budget is opt-in through
+/// `RUST_BROWSER_FRAME_MAX_PIXELS` (shared-memory path only).
 pub const MAX_IPC_FRAME_PIXELS: u32 = 3_000_000;
 
-/// Scale `width`×`height` down uniformly so `w*h <= MAX_IPC_FRAME_PIXELS`.
-pub fn clamp_ipc_frame_size(width: u32, height: u32) -> (u32, u32) {
+/// Pixel budget that fits in a shared-memory slot of `slot_bytes`.
+pub fn pixels_for_slot(slot_bytes: usize) -> u32 {
+    ((slot_bytes / 4).min(MAX_FRAME_PIXELS as usize) as u32).max(1)
+}
+
+/// Scale `width`×`height` down uniformly so `w*h <= max_pixels`.
+pub fn clamp_frame_size(width: u32, height: u32, max_pixels: u32) -> (u32, u32) {
+    let max_pixels = max_pixels.clamp(1, MAX_FRAME_PIXELS);
     let w = width.max(1).min(MAX_FRAME_WIDTH);
     let h = height.max(1).min(MAX_FRAME_HEIGHT);
     let pixels = (w as u64).saturating_mul(h as u64);
-    if pixels <= u64::from(MAX_IPC_FRAME_PIXELS) {
+    if pixels <= u64::from(max_pixels) {
         return (w, h);
     }
-    let scale = (f64::from(MAX_IPC_FRAME_PIXELS) / pixels as f64).sqrt();
+    let scale = (f64::from(max_pixels) / pixels as f64).sqrt();
     let nw = ((f64::from(w) * scale).floor() as u32).max(1);
     let nh = ((f64::from(h) * scale).floor() as u32).max(1);
     (nw, nh)
+}
+
+/// Scale down to the default binary-safe budget ([`MAX_IPC_FRAME_PIXELS`]).
+pub fn clamp_ipc_frame_size(width: u32, height: u32) -> (u32, u32) {
+    clamp_frame_size(width, height, MAX_IPC_FRAME_PIXELS)
 }
 
 pub const MAX_URL_LENGTH: usize = 8 * 1024;
@@ -483,6 +508,25 @@ mod tests {
         let aspect_in = 3024.0 / 1800.0;
         let aspect_out = f64::from(w) / f64::from(h);
         assert!((aspect_in - aspect_out).abs() < 0.05);
+    }
+
+    #[test]
+    fn clamp_frame_size_honours_larger_budget() {
+        // Full 5120×2880 fits when the shared-memory budget allows it.
+        assert_eq!(clamp_frame_size(5120, 2880, 5120 * 2880), (5120, 2880));
+        // The same request is downscaled under the default binary budget.
+        let (w, h) = clamp_frame_size(5120, 2880, MAX_IPC_FRAME_PIXELS);
+        assert!(u64::from(w) * u64::from(h) <= u64::from(MAX_IPC_FRAME_PIXELS));
+    }
+
+    #[test]
+    fn pixels_for_slot_matches_capacity() {
+        assert_eq!(
+            pixels_for_slot(MAX_IPC_FRAME_PIXELS as usize * 4),
+            MAX_IPC_FRAME_PIXELS
+        );
+        assert_eq!(pixels_for_slot(3), 1);
+        assert_eq!(pixels_for_slot(usize::MAX), MAX_FRAME_PIXELS);
     }
 
     #[test]

@@ -285,6 +285,14 @@ fn roundtrip_frame_ready_notification() {
         width: 64,
         height: 32,
         len: 64 * 32 * 4,
+        timings: crate::FrameTimings {
+            captured_unix_us: 1_700_000_000_000_000,
+            paint_us: 100,
+            readback_us: 200,
+            diff_us: 300,
+            publish_us: 400,
+            notify_us: 500,
+        },
     };
     let env = Envelope::full(2, 5, 7, msg);
     let bytes = serde_json::to_vec(&env).unwrap();
@@ -299,11 +307,27 @@ fn roundtrip_frame_ready_notification() {
             width,
             height,
             len,
+            timings,
         } => {
             assert_eq!(t, tab_id);
             assert_eq!(counter, 42);
             assert!(rect);
             assert_eq!((x, y, width, height, len), (8, 16, 64, 32, 64 * 32 * 4));
+            assert_eq!(timings.readback_us, 200);
+            assert_eq!(timings.captured_unix_us, 1_700_000_000_000_000);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn frame_ready_without_timings_deserializes_as_default() {
+    // Forward/backward compatibility: an older Content build omits `timings`.
+    let json = r#"{"FrameReady":{"tab_id":"0123456789abcdef0123456789abcdef","counter":1,"rect":false,"x":0,"y":0,"width":4,"height":4,"len":64}}"#;
+    let msg: ContentToBrowser = serde_json::from_str(json).unwrap();
+    match msg {
+        ContentToBrowser::FrameReady { timings, .. } => {
+            assert_eq!(timings, crate::FrameTimings::default());
         }
         other => panic!("unexpected payload: {other:?}"),
     }
@@ -321,6 +345,7 @@ fn frame_ready_validation_rejects_bad_len_and_origin() {
         width: 4,
         height: 4,
         len: 4 * 4 * 4,
+        timings: Default::default(),
     };
     assert!(crate::validate_content_to_browser(&good).is_ok());
 
@@ -333,6 +358,7 @@ fn frame_ready_validation_rejects_bad_len_and_origin() {
         width: 4,
         height: 4,
         len: 10,
+        timings: Default::default(),
     };
     assert!(crate::validate_content_to_browser(&bad_len).is_err());
 
@@ -345,6 +371,7 @@ fn frame_ready_validation_rejects_bad_len_and_origin() {
         width: 4,
         height: 4,
         len: 4 * 4 * 4,
+        timings: Default::default(),
     };
     assert!(crate::validate_content_to_browser(&full_with_origin).is_err());
 }

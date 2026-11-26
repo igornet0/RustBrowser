@@ -12,9 +12,16 @@ slot table:     slots × 64 B {counter, generation, tab, kind, x,y,w,h,len,seq}
 payloads:       slots × slot_capacity bytes
 ```
 
-* **2 slots by default** (`RUST_BROWSER_FRAME_SHM_SLOTS=2..4`), each sized for
-  the largest frame the v8 socket path can carry (`MAX_MESSAGE_SIZE` = 16 MiB,
-  so 2560×1440 fits). mmap is lazy, so RSS grows with frames actually written.
+* **2 slots by default** (`RUST_BROWSER_FRAME_SHM_SLOTS=2..4`). Slot capacity is
+  **adaptive**: `RUST_BROWSER_FRAME_MAX_PIXELS` (default 3 MP) × 4 bytes. With
+  the default that is 12 MB per slot, so 2 slots map 24 MB of virtual address
+  space. mmap is lazy, so RSS grows only with frames actually written (≈2 ×
+  frame bytes for a full ring).
+* **Retina opt-in**: set `RUST_BROWSER_FRAME_MAX_PIXELS=3686400` for full
+  2560×1440 (14.7 MB/slot) or `14745600` for full 5120×2880 (59 MB/slot,
+  ≈112 MB resident with 2 slots). The Browser derives both the ring capacity
+  and the framebuffer cap from the same number, so Content and Browser agree;
+  no downscale happens when the budget allows the viewport.
 * **Writer (Content)**: waits only while `write - read >= slots`
   (backpressure), fills a slot, publishes with a `Release` store of the slot
   counter, then sends a ~120 byte `ContentToBrowser::FrameReady { counter,
@@ -61,13 +68,63 @@ Notes:
 * Backpressure test: with 2 unread slots and no reader, publishes 2 frames and
   skips 8 (`PublishError::Busy`), never blocks.
 
+### P1.3 adaptive slot capacity (release, headless)
+
+`cargo test -p browser-ipc --release --test p1_frame_bench p1_adaptive_slot_bench -- --ignored --nocapture`
+
+| Frame | Slot capacity | Mapped (2 slots) | Touched | RSS growth¹ | publish+take p50 |
+|-------|---------------|------------------|---------|-------------|------------------|
+| 1280×720 | 3.5 MiB | 7.0 MiB | 7.0 MiB | +14.2 MiB | 0.24 ms |
+| 1920×1080 | 7.9 MiB | 15.8 MiB | 15.8 MiB | +31.7 MiB | 0.50 ms |
+| 2560×1440 | 14.1 MiB | 28.1 MiB | 28.1 MiB | +56.3 MiB | 0.90 ms |
+| 2304×1296 (3 MP) | 11.4 MiB | 22.8 MiB | 22.8 MiB | +22.8 MiB | 0.70 ms |
+| **5120×2880** | **56.2 MiB** | **112.5 MiB** | **112.5 MiB** | +225.0 MiB | **4.4 ms** |
+
+Single run per size; expect roughly ±30 % run-to-run variance.
+
+¹ The benchmark also holds the source and destination `Vec`s, so RSS includes
+≈4 frame buffers; in the app each side holds ~2 (frame + slot copy). RSS tracks
+*touched* slots, not capacity — a fixed 16 MiB slot maps 32 MiB but only costs
+the frames written. Therefore adaptive capacity mainly removes virtual address
+space waste and, more importantly, removes the old 16 MiB ceiling: full 5K now
+round-trips through shared memory (publish+take ~4.4 ms for 2×56 MB, ~25 GiB/s).
+
+The default stays at 3 MP because CPU readback + texture upload, not the ring,
+dominate at full 5K; `RUST_BROWSER_FRAME_MAX_PIXELS` raises it when quality
+matters more than the 60 fps target.
+
+## P1.3 phase instrumentation
+
+Every shared-memory frame now carries `FrameTimings` in `FrameReady` (additive,
+`serde(default)`, protocol v8 unchanged). Binary-IPC frames have no timings;
+their end-to-end latency is not reported:
+
+| Phase | Produced by | Meaning |
+|-------|-------------|---------|
+| `paint_us` | Content | `WebView::paint()` |
+| `readback_us` | Content | `read_context.read_to_image` |
+| `diff_us` | Content | damage detection + rect extraction |
+| `publish_us` | Content | `FrameRing::publish` (copy into slot) |
+| `notify_us` | Content (log only) | `FrameReady` socket write; the wire copy is 0 because it is measured after the write |
+| consume | Browser | `FrameRing::take` (copy out), logged as p50/p95 |
+| end-to-end | Browser | `now - captured_unix_us` (capture start → UI queue) |
+| upload / present | UI | `TextureHandle::set` duration; `now - captured_unix_us` at upload |
+
+`FrameMetrics` (transport) and `UiMetrics` (upload) are always collected with
+bounded 1024-sample histograms. They are logged at `RUST_LOG=debug` and exposed
+as `RemoteContentSession::frame_metrics()`, `PageBackend::ui_metrics()`, and in
+the end-to-end tests. A stale shared-memory notification is counted separately
+(`stale`), as is a full frame superseded before the UI uploaded it (`dropped`).
+
 ## End-to-end
 
 `cargo test -p browser-ipc --test p1_shm_e2e -- --ignored --nocapture` starts a
 real isolated Content Process, creates a tab, and asserts a frame arrives with
 the ring counters at `(1, 1)` (published and consumed). It passes here for the
-first frame; the second paint aborts on the Metal issue above, so FPS/UI
-latency/scroll measurements still need a graphical session.
+first frame. Multi-paint runs (`p0_stress`, `p1_e2e_metrics`) abort in a
+sandboxed/agent session because `MTLCompilerService` is unreachable
+(`error 141 - Reentrancy avoided`), so FPS/UI latency/scroll measurements must
+be run from Terminal.app or a real desktop session.
 
 ## Rollout and rollback
 
@@ -75,6 +132,7 @@ latency/scroll measurements still need a graphical session.
 |------|---------|--------|
 | `RUST_BROWSER_FRAME_SHM` | on | `0`/`off`/`false` → binary v8 frames only |
 | `RUST_BROWSER_FRAME_SHM_SLOTS` | `2` | ring depth, clamped to 2–4 |
+| `RUST_BROWSER_FRAME_MAX_PIXELS` | `3000000` | framebuffer/slot budget; `3686400` = full 1440p, `14745600` = full 5120×2880 |
 
 Failure handling is per-frame and fail-open:
 
@@ -83,7 +141,10 @@ Failure handling is per-frame and fail-open:
 * segment cannot be attached by Content → Content logs a warning and sends
   binary frames; the Browser still consumes both (it resolves `FrameReady`
   itself, everything else passes through);
-* frame larger than a slot → that frame goes over the socket;
+* frame larger than a slot → that frame goes over the socket when it fits
+  `MAX_MESSAGE_SIZE`, otherwise it is skipped with a warning (the budget and
+  slot capacity are derived from the same knob, so this is a misconfiguration
+  guard, not a normal path);
 * ring full (reader behind) → frame skipped and counted in `dropped_frames`;
 * slot reused before the reader copies → notification dropped, ack still sent,
   newer frame wins (no stall);
@@ -100,25 +161,34 @@ is unlinked by its owner. No new file descriptors cross the process boundary
 
 * `crates/browser-ipc/src/shm.rs` — segment create/open, atomic handshake,
   publish/take, backpressure, Drop/unlink.
+* `crates/browser-ipc/src/metrics.rs` — `FrameTimings`, bounded latency
+  histograms, transport/UI snapshots.
 * `crates/browser-ipc/src/session.rs` — ring ownership, `FrameReady` →
-  `Frame`/`FrameRect` resolution, ack/ordering unchanged.
-* `crates/browser-engine/src/content_runtime.rs` — attach at startup and
-  `send_update` (ring first, socket fallback).
+  `Frame`/`FrameRect` resolution, consume/e2e metrics, ack/ordering unchanged.
+* `crates/browser-engine/src/content_runtime.rs` — attach at startup,
+  `send_update` (ring first, socket fallback), per-phase timings.
+* `crates/browser-ui/src/page_backend.rs` — upload/presentation metrics and
+  dropped-frame accounting.
 * `crates/browser-core/src/process_manager.rs` — `frame_shm` env plumbing.
 * `crates/browser-ipc/tests/shm_ring.rs` — roundtrip, generation mismatch,
   backpressure/stale slot, oversized frame, restart rewind, cross-process
   publish + writer-exit survival.
 * `crates/browser-ipc/tests/p1_shm_e2e.rs` — real content process, one frame
-  through the ring (GUI session required).
-* `crates/browser-ipc/tests/p1_frame_bench.rs` — the table above.
+  through the ring, metrics assertions (GUI session required).
+* `crates/browser-ipc/tests/p1_e2e_metrics.rs` — 720p/1080p/1440p/5120×2880,
+  3 tabs, scroll+resize, per-size FPS/e2e table (GUI session required).
+* `crates/browser-ipc/tests/p1_frame_bench.rs` — transport and adaptive-slot
+  tables above.
 
 ## Not measured yet (needs a GUI session)
 
-* FPS / dropped frames during scrolling (end-to-end, 3 tabs).
-* UI-thread frame latency (`NewFrameReady` → egui upload).
+* FPS / dropped frames during scrolling (end-to-end, 3 tabs) — harness ready:
+  `cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture`.
+* UI-thread frame latency (`NewFrameReady` → egui upload) — collected by
+  `UiMetrics`; needs a real app run, not just the content-process test.
 * Browser/Content CPU split via Activity Monitor (the transport split is in the
   table above).
-* 1440p Retina (5120×2880) does not fit either transport today: it exceeds
-  `MAX_MESSAGE_SIZE` (16 MiB) and `MAX_FRAME_BYTES`. Raising that limit is a
-  separate change (and would need a bigger slot capacity).
+* Readback and texture-upload cost at full 5120×2880. Transport is measured
+  (4.2 ms publish+take), but the 60 fps decision for the default 3 MP cap
+  depends on those two phases, which require Servo/WebRender.
 

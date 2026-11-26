@@ -319,6 +319,10 @@ pub enum ContentToBrowser {
         height: u32,
         /// Payload length in bytes (`width * height * 4`).
         len: u32,
+        /// Phase timings captured by the Content Process (P1.3). Additive:
+        /// older peers deserialize the default (all zeroes).
+        #[serde(default)]
+        timings: crate::metrics::FrameTimings,
     },
     ConsoleMessage {
         tab_id: TabId,

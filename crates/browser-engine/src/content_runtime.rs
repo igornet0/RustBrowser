@@ -5,12 +5,14 @@
 
 use crate::events::EngineViewId;
 use crate::identity::build_preferences_with_proxy;
-use browser_core::{is_private_network_url, BrowserError, BrowserResult, TabId};
 use crate::ipc_keymap::{self, parse_ipc_key};
+use base64::Engine as _;
+use browser_core::{is_private_network_url, BrowserError, BrowserResult, TabId};
 use browser_ipc::{
-    clamp_ipc_frame_size, connect_unix, validate_browser_to_content, BrowserToContent,
-    ContentToBrowser, CookieInfo, Envelope, FrameBuffer, FrameKind, FrameRing, InputEventMsg,
-    IpcReader, IpcWriter, NetworkRequestMsg, NetworkRouteMsg, PublishError, FRAME_HEADER_LEN,
+    clamp_frame_size, connect_unix, elapsed_us, pixels_for_slot, unix_now_us,
+    validate_browser_to_content, BrowserToContent, ContentToBrowser, CookieInfo, Envelope,
+    FrameBuffer, FrameKind, FrameRing, FrameTimings, InputEventMsg, IpcReader, IpcWriter,
+    NetworkRequestMsg, NetworkRouteMsg, PublishError, FRAME_HEADER_LEN, MAX_IPC_FRAME_PIXELS,
     MAX_NETWORK_LOG, PROTOCOL_VERSION, RECT_HEADER_LEN,
 };
 use euclid::Scale;
@@ -18,11 +20,9 @@ use servo::{
     CompositionEvent, CompositionState, CookieSource, ImeEvent, InputEvent, JSValue,
     JavaScriptEvaluationError, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, RenderingContext, Servo, ServoBuilder,
-    SoftwareRenderingContext, UserContentManager, UserScript, WebResourceLoad,
-    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent,
-    WheelMode,
+    SoftwareRenderingContext, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse,
+    WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
-use base64::Engine as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -206,7 +206,8 @@ impl WebViewDelegate for Delegate {
     fn notify_url_changed(&self, webview: WebView, url: Url) {
         if let Some(tab_id) = self.shared.tab_for(&webview) {
             info!(%tab_id, %url, "content navigation");
-            self.shared.push(ContentToBrowser::UrlChanged { tab_id, url });
+            self.shared
+                .push(ContentToBrowser::UrlChanged { tab_id, url });
         }
     }
 
@@ -326,8 +327,7 @@ impl ContentRuntime {
         }
 
         let wake = Arc::new(AtomicBool::new(false));
-        let preferences =
-            build_preferences_with_proxy(None, options.proxy_url.as_deref());
+        let preferences = build_preferences_with_proxy(None, options.proxy_url.as_deref());
         info!(
             proxy_arg = ?options.proxy_url,
             http_proxy = %preferences.network_http_proxy_uri,
@@ -513,14 +513,22 @@ impl ContentRuntime {
     }
 
     fn resize(&mut self, width: u32, height: u32, scale: f64) {
-        // Cap the framebuffer so base64-encoded frames stay under
-        // MAX_MESSAGE_SIZE. The Browser computes the effective hidpi from the
-        // capped size, so the CSS viewport stays correct even when capped.
-        let (w, h) = clamp_ipc_frame_size(width.max(1).min(8192), height.max(1).min(8192));
+        // Cap the framebuffer to the transport budget: the shared-memory slot
+        // size when attached (P1.3, opt-in via RUST_BROWSER_FRAME_MAX_PIXELS),
+        // otherwise the binary-safe 3 MP default. The Browser computes the
+        // effective hidpi from the capped size, so the CSS viewport stays
+        // correct even when capped.
+        let max_pixels = self
+            .frame_ring
+            .as_ref()
+            .map(|ring| pixels_for_slot(ring.slot_capacity()))
+            .unwrap_or(MAX_IPC_FRAME_PIXELS);
+        let (w, h) = clamp_frame_size(width.max(1).min(8192), height.max(1).min(8192), max_pixels);
         if w != width || h != height {
             warn!(
                 requested = %format!("{width}x{height}"),
                 capped = %format!("{w}x{h}"),
+                max_pixels,
                 "content framebuffer capped for IPC"
             );
         }
@@ -657,31 +665,44 @@ impl ContentRuntime {
     }
 
     /// Paint and read the framebuffer back to CPU. Returns the frame plus the
-    /// readback duration (GPU→CPU copy), which is the dominant render cost in
-    /// the isolated software path.
-    fn capture_frame(&mut self, tab_id: TabId) -> Option<(FrameBuffer, Duration)> {
+    /// phase timings (paint + GPU→CPU readback), which are the dominant render
+    /// costs in the isolated software path.
+    fn capture_frame(&mut self, tab_id: TabId) -> Option<(FrameBuffer, FrameTimings)> {
         let wv = self.views.get(&tab_id)?;
+        let mut timings = FrameTimings {
+            captured_unix_us: unix_now_us(),
+            ..Default::default()
+        };
+        let paint_started = Instant::now();
         wv.paint();
+        timings.paint_us = elapsed_us(paint_started);
         let w = self.page_size.width as i32;
         let h = self.page_size.height as i32;
         let rect = euclid::Box2D::new(euclid::Point2D::new(0, 0), euclid::Point2D::new(w, h));
         let started = Instant::now();
         let img = self.context.read_to_image(rect)?;
-        let readback = started.elapsed();
+        timings.readback_us = elapsed_us(started);
         Some((
             FrameBuffer {
                 width: img.width(),
                 height: img.height(),
                 rgba: img.into_raw(),
             },
-            readback,
+            timings,
         ))
     }
 
     /// Damage-track the freshly captured frame against the previous one and
     /// decide whether to send the full frame or only the changed sub-rect.
     /// Updates `self.prev_frame` (single buffer, for the most recent tab).
-    fn classify_frame(&mut self, tab_id: TabId, frame: FrameBuffer) -> FrameUpdate {
+    /// Returns the update plus the diff/extract duration.
+    fn classify_frame(&mut self, tab_id: TabId, frame: FrameBuffer) -> (FrameUpdate, u32) {
+        let started = Instant::now();
+        let update = self.classify_frame_inner(tab_id, frame);
+        (update, elapsed_us(started))
+    }
+
+    fn classify_frame_inner(&mut self, tab_id: TabId, frame: FrameBuffer) -> FrameUpdate {
         let w = frame.width;
         let h = frame.height;
         let cur = frame.rgba;
@@ -747,6 +768,7 @@ impl ContentRuntime {
         generation: u64,
         tab_id: TabId,
         update: FrameUpdate,
+        timings: &mut FrameTimings,
     ) -> Option<(usize, Result<(), browser_ipc::IpcError>)> {
         let (kind, x, y, width, height, bytes, rect) = match &update {
             FrameUpdate::Full(frame) => (
@@ -772,6 +794,7 @@ impl ContentRuntime {
                 FrameUpdate::Full(frame) => frame.rgba.as_slice(),
                 FrameUpdate::Rect { rgba, .. } => rgba.as_slice(),
             };
+            let publish_started = Instant::now();
             match ring.publish(
                 generation,
                 seq,
@@ -785,6 +808,7 @@ impl ContentRuntime {
                 Duration::from_millis(8),
             ) {
                 Ok(counter) => {
+                    timings.publish_us = elapsed_us(publish_started);
                     writer.generation = generation;
                     let msg = ContentToBrowser::FrameReady {
                         tab_id,
@@ -795,11 +819,12 @@ impl ContentRuntime {
                         width,
                         height,
                         len: bytes as u32,
+                        timings: *timings,
                     };
-                    return Some((
-                        bytes,
-                        writer.send(&Envelope::full(rid, generation, seq, msg)),
-                    ));
+                    let notify_started = Instant::now();
+                    let result = writer.send(&Envelope::full(rid, generation, seq, msg));
+                    timings.notify_us = elapsed_us(notify_started);
+                    return Some((bytes, result));
                 }
                 Err(PublishError::Busy) => {
                     // Reader is behind: dropping is cheaper than queueing an
@@ -827,10 +852,9 @@ impl ContentRuntime {
             warn!(bytes, "skip frame — would exceed IPC budget");
             return None;
         }
+        let notify_started = Instant::now();
         let result = match update {
-            FrameUpdate::Full(frame) => {
-                writer.send_frame(rid, generation, seq, tab_id, &frame)
-            }
+            FrameUpdate::Full(frame) => writer.send_frame(rid, generation, seq, tab_id, &frame),
             FrameUpdate::Rect {
                 x,
                 y,
@@ -839,6 +863,7 @@ impl ContentRuntime {
                 rgba,
             } => writer.send_frame_rect(rid, generation, seq, tab_id, x, y, width, height, &rgba),
         };
+        timings.notify_us = elapsed_us(notify_started);
         Some((bytes, result))
     }
 
@@ -855,8 +880,13 @@ impl ContentRuntime {
         };
         let shared = self.shared.clone();
         wv.evaluate_javascript(script, move |res| {
-            let result = res.map(|v| js_value_to_json(&v)).map_err(|e| script_error(&e));
-            shared.push_reply(request_id, ContentToBrowser::ScriptResult { tab_id, result });
+            let result = res
+                .map(|v| js_value_to_json(&v))
+                .map_err(|e| script_error(&e));
+            shared.push_reply(
+                request_id,
+                ContentToBrowser::ScriptResult { tab_id, result },
+            );
         });
         self.servo.spin_event_loop();
     }
@@ -900,7 +930,13 @@ impl ContentRuntime {
         self.wake.store(false, Ordering::SeqCst);
         self.servo.spin_event_loop();
         // Without the frame stream nothing else paints in automation mode.
-        let pending: Vec<TabId> = self.shared.screenshot_pending.borrow().iter().copied().collect();
+        let pending: Vec<TabId> = self
+            .shared
+            .screenshot_pending
+            .borrow()
+            .iter()
+            .copied()
+            .collect();
         for tab_id in pending {
             if let Some(wv) = self.views.get(&tab_id) {
                 wv.paint();
@@ -934,7 +970,11 @@ pub fn run_content_process(
         }
     }
     let stream = stream.ok_or_else(|| BrowserError::engine("content ipc connect timeout"))?;
-    let mut writer = IpcWriter::new(stream.try_clone().map_err(|e| BrowserError::engine(e.to_string()))?);
+    let mut writer = IpcWriter::new(
+        stream
+            .try_clone()
+            .map_err(|e| BrowserError::engine(e.to_string()))?,
+    );
     let mut reader = IpcReader::new(stream);
     // Responsive polling loop; message bodies use a long timeout once started.
     reader.set_read_timeout(Some(Duration::from_millis(10)));
@@ -1087,11 +1127,11 @@ pub fn run_content_process(
                         runtime.handle_input(tab_id, event);
                     }
                     BrowserToContent::RequestFrame { tab_id } => {
-                        if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
-                            let update = runtime.classify_frame(tab_id, frame);
+                        if let Some((frame, mut timings)) = runtime.capture_frame(tab_id) {
+                            let (update, diff_us) = runtime.classify_frame(tab_id, frame);
+                            timings.diff_us = diff_us;
                             let seq = out_seq;
                             out_seq += 1;
-                            let started = Instant::now();
                             match runtime.send_update(
                                 &mut writer,
                                 rid,
@@ -1099,6 +1139,7 @@ pub fn run_content_process(
                                 generation,
                                 tab_id,
                                 update,
+                                &mut timings,
                             ) {
                                 Some((sent_bytes, Ok(()))) => {
                                     runtime.frame_in_flight = Some((tab_id, seq, Instant::now()));
@@ -1106,8 +1147,12 @@ pub fn run_content_process(
                                     debug!(
                                         tab = %tab_id,
                                         bytes = sent_bytes,
-                                        readback_us = readback.as_micros() as u64,
-                                        write_us = started.elapsed().as_micros() as u64,
+                                        paint_us = timings.paint_us,
+                                        readback_us = timings.readback_us,
+                                        diff_us = timings.diff_us,
+                                        publish_us = timings.publish_us,
+                                        notify_us = timings.notify_us,
+                                        content_us = timings.content_us(),
                                         "frame sent (requested)"
                                     );
                                 }
@@ -1160,11 +1205,7 @@ pub fn run_content_process(
                         let manager = runtime.servo.site_data_manager();
                         for info in cookies {
                             if let Some(cookie) = cookie_from_info(info) {
-                                manager.set_cookie_for_url(
-                                    url.clone(),
-                                    cookie,
-                                    None,
-                                );
+                                manager.set_cookie_for_url(url.clone(), cookie, None);
                             }
                         }
                     }
@@ -1225,9 +1266,15 @@ pub fn run_content_process(
                     let (tab_id, is_script) = reply_kind.expect("checked");
                     let err = format!("reply too large: {n} bytes");
                     let replacement = if is_script {
-                        ContentToBrowser::ScriptResult { tab_id, result: Err(err) }
+                        ContentToBrowser::ScriptResult {
+                            tab_id,
+                            result: Err(err),
+                        }
                     } else {
-                        ContentToBrowser::Screenshot { tab_id, result: Err(err) }
+                        ContentToBrowser::Screenshot {
+                            tab_id,
+                            result: Err(err),
+                        }
                     };
                     let seq = out_seq;
                     out_seq += 1;
@@ -1241,13 +1288,8 @@ pub fn run_content_process(
         }
 
         // Throttled automatic frame for focused tab (not needed for headless automation).
-        let dirty = !runtime.options.automation
-            && runtime
-            .shared
-            .dirty
-            .lock()
-            .map(|d| *d)
-            .unwrap_or(false);
+        let dirty =
+            !runtime.options.automation && runtime.shared.dirty.lock().map(|d| *d).unwrap_or(false);
         if dirty && runtime.last_frame.elapsed() > Duration::from_millis(33) {
             if let Some(tab_id) = runtime.focused {
                 // Single-frame-in-flight: never spend a readback on a frame the
@@ -1273,12 +1315,12 @@ pub fn run_content_process(
                     if let Ok(mut d) = runtime.shared.dirty.lock() {
                         *d = false;
                     }
-                    if let Some((frame, readback)) = runtime.capture_frame(tab_id) {
-                        let update = runtime.classify_frame(tab_id, frame);
+                    if let Some((frame, mut timings)) = runtime.capture_frame(tab_id) {
+                        let (update, diff_us) = runtime.classify_frame(tab_id, frame);
+                        timings.diff_us = diff_us;
                         next_id += 1;
                         let seq = out_seq;
                         out_seq += 1;
-                        let started = Instant::now();
                         // `None` when the update was skipped (over budget / ring
                         // full): nothing was written, so no ack slot is taken.
                         let result = runtime.send_update(
@@ -1288,6 +1330,7 @@ pub fn run_content_process(
                             generation,
                             tab_id,
                             update,
+                            &mut timings,
                         );
                         match result {
                             Some((sent_bytes, Ok(()))) => {
@@ -1301,8 +1344,12 @@ pub fn run_content_process(
                                         bytes = sent_bytes,
                                         rect_frames = rects,
                                         full_frames = fulls,
-                                        readback_us = readback.as_micros() as u64,
-                                        write_us = started.elapsed().as_micros() as u64,
+                                        paint_us = timings.paint_us,
+                                        readback_us = timings.readback_us,
+                                        diff_us = timings.diff_us,
+                                        publish_us = timings.publish_us,
+                                        notify_us = timings.notify_us,
+                                        content_us = timings.content_us(),
                                         dropped = runtime.dropped_frames,
                                         "frame sent (dirty)"
                                     );
@@ -1394,7 +1441,11 @@ fn cookie_from_info(info: CookieInfo) -> Option<cookie::Cookie<'static>> {
     if let Some(domain) = info.domain.filter(|d| !d.is_empty()) {
         builder = builder.domain(domain);
     }
-    builder = builder.path(info.path.filter(|p| !p.is_empty()).unwrap_or_else(|| "/".into()));
+    builder = builder.path(
+        info.path
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "/".into()),
+    );
     if info.secure {
         builder = builder.secure(true);
     }
@@ -1462,10 +1513,7 @@ mod tests {
 
         assert!(cookie_from_info(CookieInfo::default()).is_none());
         assert_eq!(expiration_unix(None), None);
-        assert_eq!(
-            expiration_unix(Some(cookie::Expiration::Session)),
-            None
-        );
+        assert_eq!(expiration_unix(Some(cookie::Expiration::Session)), None);
     }
 
     #[test]
@@ -1474,14 +1522,21 @@ mod tests {
         obj.insert("title".to_string(), JSValue::String("Example".into()));
         obj.insert(
             "links".to_string(),
-            JSValue::Array(vec![JSValue::Number(1.0), JSValue::Null, JSValue::Boolean(true)]),
+            JSValue::Array(vec![
+                JSValue::Number(1.0),
+                JSValue::Null,
+                JSValue::Boolean(true),
+            ]),
         );
         obj.insert("el".to_string(), JSValue::Element("e1".into()));
         let v = js_value_to_json(&JSValue::Object(obj));
         assert_eq!(v["title"], "Example");
         assert_eq!(v["links"], serde_json::json!([1.0, null, true]));
         assert_eq!(v["el"]["$type"], "element");
-        assert_eq!(js_value_to_json(&JSValue::Number(f64::NAN)), serde_json::Value::Null);
+        assert_eq!(
+            js_value_to_json(&JSValue::Number(f64::NAN)),
+            serde_json::Value::Null
+        );
     }
 
     #[test]
@@ -1558,7 +1613,10 @@ mod tests {
             for _ in 0..n {
                 assert!(diff_rects(&prev, &prev, w, h).is_none());
             }
-            eprintln!("damage {w}x{h}: no-change compare {:?}/frame", t0.elapsed() / n);
+            eprintln!(
+                "damage {w}x{h}: no-change compare {:?}/frame",
+                t0.elapsed() / n
+            );
         }
     }
 }
