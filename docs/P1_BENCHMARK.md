@@ -211,9 +211,10 @@ as a regression gate.
 Decision:
 
 * **Default stays 3 MP.** The ring itself can carry full 5K (4.4 ms for
-  2×56 MB). First-frame readback is ~9–10 ms at 3 MP versus ~30 ms at full 5K
-  (see below), and full 5K costs ~112 MB resident for 2 slots. Texture upload
-  and steady-state FPS still need the GUI run.
+  2×56 MB). First-frame readback is ~8–10 ms at 3 MP versus ~30–50 ms at full
+  5K, and full 5K measured ~236 MiB Content + ~141 MiB Browser RSS (the ring
+  alone is 112 MiB). Texture upload and steady-state FPS still need the GUI
+  run.
 * **Opt-in, not a hard ceiling:** `RUST_BROWSER_FRAME_MAX_PIXELS=3686400`
   removes the 1440p downscale; `14745600` removes the 5120×2880 downscale.
   The Browser derives both the slot capacity and the framebuffer cap from the
@@ -236,28 +237,30 @@ enqueue) — the render + GPU→CPU copy happens inside `read_to_image`, so
 
 Full resolution (`RUST_BROWSER_FRAME_MAX_PIXELS=14745600`):
 
-| Requested | Delivered | paint | readback | diff | publish | consume | e2e |
-|-----------|-----------|-------|----------|------|---------|---------|-----|
-| 1280×720 | 1280×720 | 19 µs | 5.05 ms | 67 µs | 0.22 ms | 0.51 ms | 6.69 ms |
-| 1920×1080 | 1920×1080 | 13 µs | 6.13 ms | 0.82 ms | 0.61 ms | 1.14 ms | 10.44 ms |
-| 2560×1440 | 2560×1440 | 16 µs | 9.57 ms | 1.21 ms | 1.05 ms | 1.88 ms | 15.26 ms |
-| 5120×2880 | 5120×2880 | 10 µs | 29.79 ms | 4.25 ms | 3.90 ms | 7.45 ms | 47.33 ms |
+| Requested | Delivered | paint | readback | diff | publish | consume | e2e | Content RSS | Browser RSS |
+|-----------|-----------|-------|----------|------|---------|---------|-----|-------------|-------------|
+| 1280×720 | 1280×720 | 39 µs | 5.03 ms | 0.16 ms | 0.38 ms | 0.48 ms | 6.64 ms | 64 MiB | 9 MiB |
+| 1920×1080 | 1920×1080 | 18 µs | 9.16 ms | 0.69 ms | 0.69 ms | 1.58 ms | 14.31 ms | 75 MiB | 22 MiB |
+| 2560×1440 | 2560×1440 | 18 µs | 11.67 ms | 1.32 ms | 1.20 ms | 2.60 ms | 17.27 ms | 101 MiB | 42 MiB |
+| 5120×2880 | 5120×2880 | 16 µs | 50.09 ms | 4.29 ms | 4.50 ms | 12.30 ms | 71.48 ms | 236 MiB | 141 MiB |
 
 Default 3 MP cap:
 
-| Requested | Delivered | paint | readback | diff | publish | consume | e2e |
-|-----------|-----------|-------|----------|------|---------|---------|-----|
-| 1280×720 | 1280×720 | 8 µs | 4.32 ms | 72 µs | 0.26 ms | 0.46 ms | 6.97 ms |
-| 1920×1080 | 1920×1080 | 11 µs | 6.61 ms | 0.54 ms | 0.59 ms | 1.03 ms | 10.53 ms |
-| 2560×1440 | 2309×1299 | 11 µs | 9.37 ms | 1.08 ms | 0.93 ms | 1.59 ms | 13.56 ms |
-| 5120×2880 | 2309×1299 | 10 µs | 10.21 ms | 1.10 ms | 0.87 ms | 1.28 ms | 15.53 ms |
+| Requested | Delivered | paint | readback | diff | publish | consume | e2e | Content RSS | Browser RSS |
+|-----------|-----------|-------|----------|------|---------|---------|-----|-------------|-------------|
+| 1280×720 | 1280×720 | 9 µs | 4.32 ms | 70 µs | 0.27 ms | 0.49 ms | 6.48 ms | 65 MiB | 9 MiB |
+| 1920×1080 | 1920×1080 | 9 µs | 6.33 ms | 0.69 ms | 0.60 ms | 1.06 ms | 10.07 ms | 76 MiB | 22 MiB |
+| 2560×1440 | 2309×1299 | 12 µs | 8.45 ms | 1.11 ms | 0.84 ms | 1.79 ms | 13.56 ms | 103 MiB | 37 MiB |
+| 5120×2880 | 2309×1299 | 12 µs | 9.94 ms | 1.14 ms | 1.10 ms | 1.30 ms | 13.63 ms | 89 MiB | 37 MiB |
 
-Three runs per configuration; readback varied ±25 % and the 5K e2e ranged
-47–66 ms. **The 3 MP cap cuts first-frame end-to-end from ~47 ms to ~15 ms at
-5K**, which is why it stays the default. Diff/publish together are ~1–2 ms at
-3 MP (≈10 % of e2e), so multi-rect transport is not the next bottleneck —
-readback is. Steady-state FPS, scroll and UI texture upload still require the
-egui loop.
+Three runs per configuration; readback varied ±25–40 % and the full-5K e2e
+ranged 47–71 ms. RSS is `ps rss` right after the first frame and includes the
+test harness on the Browser side; treat it as ±20 %. **The 3 MP cap cuts
+first-frame end-to-end from ~47–71 ms to ~14 ms at 5K and saves ~150 MiB in
+Content and ~100 MiB in Browser RSS**, which is why it stays the default.
+Diff/publish together are ~1–2 ms at 3 MP (≈10 % of e2e), so multi-rect
+transport is not the next bottleneck — readback is. Steady-state FPS, scroll
+and UI texture upload still require the egui loop.
 
 Command:
 

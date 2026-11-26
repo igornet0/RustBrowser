@@ -188,8 +188,8 @@ is unlinked by its owner. No new file descriptors cross the process boundary
   `cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture`.
 * UI-thread frame latency (`NewFrameReady` → egui upload) — collected by
   `UiMetrics`; needs a real app run, not just the content-process test.
-* Browser/Content CPU split via Activity Monitor (the transport split is in the
-  table above).
+* Browser/Content CPU split via Activity Monitor (first-frame RSS is in
+  `P1_BENCHMARK.md`; the transport split is in the table above).
 * Readback and texture-upload cost at full 5120×2880. First-frame readback is
   measured (~30 ms at 5K, ~10 ms at the 3 MP cap; see `P1_BENCHMARK.md`), but
   steady-state readback and UI texture upload still require Servo/WebRender in

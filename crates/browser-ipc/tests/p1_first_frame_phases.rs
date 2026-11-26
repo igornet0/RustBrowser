@@ -67,6 +67,16 @@ fn page_doc() -> String {
         .to_string()
 }
 
+/// Resident set size in MiB for `pid` (macOS `ps`).
+fn rss_mb(pid: u32) -> Option<f64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let kb: f64 = String::from_utf8(out.stdout).ok()?.trim().parse().ok()?;
+    Some(kb / 1024.0)
+}
+
 struct Row {
     delivered: Option<(u32, u32)>,
     paint_us: u32,
@@ -75,6 +85,8 @@ struct Row {
     publish_us: u32,
     consume_us: u64,
     e2e_us: u64,
+    content_rss_mb: Option<f64>,
+    browser_rss_mb: Option<f64>,
 }
 
 /// Spawn a fresh Content Process, resize *before* creating the tab (so the
@@ -124,6 +136,8 @@ fn measure(exe: &PathBuf, w: u32, h: u32) -> Row {
 
     let timings = session.last_frame_timings(tab).unwrap_or_default();
     let metrics = session.frame_metrics();
+    let content_rss_mb = session.content_pid().and_then(rss_mb);
+    let browser_rss_mb = rss_mb(std::process::id());
     session.shutdown();
     let _ = std::fs::remove_dir_all(&content_dir);
 
@@ -135,6 +149,8 @@ fn measure(exe: &PathBuf, w: u32, h: u32) -> Row {
         publish_us: timings.publish_us,
         consume_us: metrics.consume_p50_us,
         e2e_us: metrics.e2e_p50_us,
+        content_rss_mb,
+        browser_rss_mb,
     }
 }
 
@@ -153,8 +169,9 @@ fn first_frame_phase_cost_by_size() {
         if shm { "shm" } else { "binary-ipc" }
     );
     println!(
-        "{:<12} {:<12} {:>8} {:>9} {:>7} {:>8} {:>8} {:>8}",
-        "requested", "delivered", "paint", "readback", "diff", "publish", "consume", "e2e"
+        "{:<12} {:<12} {:>8} {:>9} {:>7} {:>8} {:>8} {:>8} {:>9} {:>9}",
+        "requested", "delivered", "paint", "readback", "diff", "publish", "consume", "e2e",
+        "contentRSS", "browserRSS"
     );
 
     for (w, h) in SIZES {
@@ -163,8 +180,9 @@ fn first_frame_phase_cost_by_size() {
             panic!("no frame delivered at {w}x{h}");
         };
         let capped = if (dw, dh) == (w, h) { "" } else { " (capped)" };
+        let rss = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |m| format!("{m:.0}M"));
         println!(
-            "{:<12} {:<12} {:>7}us {:>8}us {:>6}us {:>7}us {:>7}us {:>7}us",
+            "{:<12} {:<12} {:>7}us {:>8}us {:>6}us {:>7}us {:>7}us {:>7}us {:>9} {:>9}",
             format!("{w}x{h}"),
             format!("{dw}x{dh}{capped}"),
             row.paint_us,
@@ -173,6 +191,8 @@ fn first_frame_phase_cost_by_size() {
             row.publish_us,
             row.consume_us,
             row.e2e_us,
+            rss(row.content_rss_mb),
+            rss(row.browser_rss_mb),
         );
         if shm {
             assert!(
