@@ -288,6 +288,16 @@ cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocaptu
 RUST_BROWSER_FRAME_SHM=0 cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture
 ```
 
+Or run the whole acceptance set (first-frame table, SHM e2e, SHM + binary
+3-tab/+5120×2880 run, and the P0 stress loop) with CPU/RSS sampling:
+
+```bash
+scripts/p1_gui_bench.sh
+```
+
+It writes per-test logs and `cpu.log` under `/tmp/rb-p1-gui-*`. `SKIP_STRESS=1`
+skips the 2-minute stress loop.
+
 The first command prints per-size frames/s, consume p50, end-to-end p50/p95 and
 stale counts for 720p/1080p/1440p/5120×2880 with three tabs, scrolling and
 resize. `RUST_LOG=debug` adds the Content-side phase split. The 5120×2880 row

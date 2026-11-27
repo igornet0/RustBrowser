@@ -208,6 +208,13 @@ is unlinked by its owner. No new file descriptors cross the process boundary
 
 ## Not measured yet (needs a GUI session)
 
+In this agent session the GUI route is blocked at the OS level, not just by
+missing shaders: `osascript` cannot reach Terminal (`-1728`), `open` of
+`/System/Applications/Utilities/Terminal.app` fails with
+`kLSNoExecutableErr`, and `launchctl print gui/501` returns the same
+`141: Reentrancy avoided` seen from `MTLCompilerService`. Run the commands
+below from a real Terminal.app/desktop login.
+
 * FPS / dropped frames during scrolling (end-to-end, 3 tabs) — harness ready:
   `cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture`.
 * UI-thread frame latency (`NewFrameReady` → egui upload) — collected by
@@ -235,10 +242,31 @@ The first-frame table makes the ordering unambiguous: at the 3 MP default,
   bound to the Servo thread. Moving it off-thread needs a second GL
   context/PBO or an IOSurface handoff — i.e. the P2 zero-copy design, not a
   refactor of the current loop.
-* **The real fix is the hardware path (P2).** A `RenderingContext` that exposes
-  the rendered texture (`create_texture`) and hands the Browser an IOSurface
-  would remove the CPU copy and the `publish` copy entirely. That is gated on
-  the GUI run confirming texture upload/presentation costs, per the plan.
+* **"Software adapter" is not the problem on macOS.** `SoftwareRenderingContext`
+  calls `surfman::Connection::create_software_adapter`, but the CGL/IO-surface
+  backend maps that to `create_low_power_adapter()` (only `is_low_power = true`;
+  there is no CPU rasterizer). Servo therefore already renders through the
+  hardware CGL context, and WebRender logs `is_software: false`. Switching to
+  `WindowRenderingContext`/`OffscreenRenderingContext` would not remove the
+  synchronous `read_to_image` copy; the copy is the cost, not the adapter.
+* **The real fix is the zero-copy path (P2).** A `RenderingContext` that
+  exposes the rendered texture (`create_texture`) and hands the Browser an
+  IOSurface would remove the CPU copy and the `publish` copy entirely. That is
+  gated on the GUI run confirming texture upload/presentation costs, per the
+  plan, and is explicitly out of scope until those numbers exist.
+
+### Stale-frame accounting (what is and is not bounded)
+
+Full frames are bounded: `PageBackend` keeps one `frames[tab]` and one texture
+version, so a newer full frame replaces an un-uploaded one (counted as
+`dropped`). Damage rects are different: `pending_rects[tab]` is a `Vec` that is
+drained on the egui paint, and every rect is needed to reconstruct the frame,
+so they cannot be dropped without leaving stale pixels. In practice Content
+sends at most one update per `RUST_BROWSER_FRAME_INTERVAL_MS` and the ack is
+sent as soon as the notify is read, so a UI stall can accumulate several
+rects. True presentation backpressure would ack after upload (or make Content
+send a full generation when the UI falls behind); that needs the GUI run to
+measure how often it happens, so it is not implemented yet.
 
 Until then the default 3 MP cap is the lever that keeps readback under the
 16 ms frame budget at common viewports.
