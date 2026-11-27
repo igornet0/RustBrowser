@@ -305,6 +305,34 @@ prints the delivered size next to the request, so a downscale is visible.
 
 ---
 
+## P1.4: presentation-aware backpressure (implemented)
+
+The P1.3 `FrameAck` was sent as soon as the Browser reader thread resolved a
+frame. That bounded frames in transport, not frames un-presented, so a slow
+egui upload could fall behind while Content kept emitting damage rects.
+
+P1.4 defers the ack until `PageBackend::paint_page_egui` has written the pixels
+into the texture:
+
+| Piece | Behaviour |
+| --- | --- |
+| `PresentationTracker` | one un-presented frame per tab; a newer frame supersedes and immediately acks the older sequence |
+| ACK point | after full-frame upload or after draining damage rects |
+| Watchdog | 250 ms: ack an un-presented frame; if it was a rect, also request a full resync |
+| Content backstop | existing 500 ms in-flight expiry |
+| Rect queue | `MAX_PENDING_RECTS = 8`; overflow clears the queue, releases the slot, requests a full frame |
+| Protocol | `RequestFrame.full: bool` additive with `serde(default)`; still v8 |
+| Close | `destroy_view` discards any un-presented frame |
+
+Tests: `cargo test -p browser-ipc presentation` and the protocol default test.
+The unit tests simulate a slow UI (frames resolving every 10 ms, presenting
+every 50 ms) and assert the tracker never exceeds one entry per tab.
+
+The 250 ms watchdog is deliberately short: an artificial 300 ms upload causes a
+full resync every ~250 ms instead of blocking Content. That is the intended
+failure mode — recover pixels, never wait forever. It still needs the desktop
+GUI run to quantify how often the watchdog fires under real texture upload.
+
 ## How to re-run
 
 ```bash

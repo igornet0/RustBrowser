@@ -261,12 +261,49 @@ Full frames are bounded: `PageBackend` keeps one `frames[tab]` and one texture
 version, so a newer full frame replaces an un-uploaded one (counted as
 `dropped`). Damage rects are different: `pending_rects[tab]` is a `Vec` that is
 drained on the egui paint, and every rect is needed to reconstruct the frame,
-so they cannot be dropped without leaving stale pixels. In practice Content
-sends at most one update per `RUST_BROWSER_FRAME_INTERVAL_MS` and the ack is
-sent as soon as the notify is read, so a UI stall can accumulate several
-rects. True presentation backpressure would ack after upload (or make Content
-send a full generation when the UI falls behind); that needs the GUI run to
-measure how often it happens, so it is not implemented yet.
+so they cannot be dropped without leaving stale pixels. P1.4 closes this gap
+(see below): the ack is now deferred until the UI applies the frame, so Content
+keeps at most one un-presented frame per tab and the rect queue is bounded by
+construction. A `MAX_PENDING_RECTS` safety net turns any residual backlog into
+a full-frame resync instead of unbounded growth.
+
+### P1.4: presentation-aware backpressure
+
+The P1.3 ack was sent by the Browser reader thread as soon as a frame was
+resolved, so it bounded frames *in transport*, not frames *un-presented*. A
+slow egui upload could fall behind while Content kept producing damage rects.
+
+P1.4 moves the ack to the moment the UI has actually written the pixels into
+the texture:
+
+* `PresentationTracker` (`crates/browser-ipc/src/presentation.rs`) holds at
+  most one un-presented frame per tab. `resolve` records it; a newer frame
+  supersedes the older one and immediately acks the older sequence so Content
+  is never left waiting on a frame the UI will never apply.
+* `PageBackend::paint_page_egui` calls `ack_presented(tab)` after a full-frame
+  upload or after draining damage rects. Content's single in-flight slot is
+  only released at that point.
+* A 250 ms watchdog (`DEFAULT_ACK_TIMEOUT`) acks a frame the UI never presents
+  (hidden window, background tab) so Content cannot stall. If the expired frame
+  was a damage rect, it also sends `RequestFrame { full: true }`; Content drops
+  its damage baseline (`prev_frame = None`) and emits a clean full frame, so the
+  un-applied change is recovered rather than lost.
+* Content keeps its own 500 ms in-flight expiry as the hard backstop if the ack
+  or resync message is lost.
+* `pending_rects[tab]` is capped at `MAX_PENDING_RECTS = 8`. On overflow the
+  queue is cleared, the pending frame is discarded (releasing the slot), and a
+  full resync is requested — no stale pixels, no double in-flight.
+* `destroy_view` discards any un-presented frame before closing the tab.
+
+The `RequestFrame.full` flag is additive with `#[serde(default)]`, so the
+protocol stays at v8 and older peers treat it as `false`. The tracker is
+covered by unit tests (`slow_ui_never_accumulates`, `newer_frame_supersedes_older`,
+`timeout_acks_and_resyncs_rect`, `discard_releases_without_counting_presentation`),
+and the default-deserialization of `full` by `request_frame_without_full_flag_defaults_false`.
+
+The 250 ms watchdog means a genuinely stalled UI (e.g. an artificial 300 ms
+upload) will cause a full resync roughly every 250 ms rather than freezing
+Content. That is the intended failure mode: recover the pixels, never block.
 
 Until then the default 3 MP cap is the lever that keeps readback under the
 16 ms frame budget at common viewports.
