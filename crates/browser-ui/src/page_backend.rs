@@ -27,6 +27,10 @@ use winit::raw_window_handle::{DisplayHandle, WindowHandle};
 
 /// Cursor moves are coalesced to ~125 Hz; only the last position matters.
 const MOUSE_COALESCE: Duration = Duration::from_millis(8);
+/// Hard cap on queued damage rects per tab. With presentation-aware ACKs there
+/// should be at most one un-presented frame per tab; this is a safety net that
+/// turns a pathological backlog into a full-frame resync instead of growth.
+const MAX_PENDING_RECTS: usize = 8;
 /// Window resizes are throttled to ~30 Hz with a trailing send.
 const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(33);
 
@@ -717,6 +721,8 @@ impl PageBackend {
             frame_uploads,
             frame_capture_us,
             ui_metrics,
+            sessions,
+            view_sessions,
             ..
         } = self
         else {
@@ -724,6 +730,11 @@ impl PageBackend {
         };
         // Do not request_frame every egui paint — Content pushes dirty frames on its own.
         // Spamming RequestFrame on Retina stalls Content on encode and freezes loads.
+        //
+        // P1.4: ACK only after the pixels are actually in the texture. Until
+        // then Content keeps the single in-flight slot, so a slow UI cannot
+        // accumulate stale frames or damage rects.
+        let mut applied = false;
         let version = frame_versions.get(&tab).copied().unwrap_or(0);
         // Capture timestamp of the frame that produced this version (Unix µs).
         let capture_us = frame_capture_us.get(&tab).copied();
@@ -763,6 +774,7 @@ impl PageBackend {
                         upload_started.elapsed().as_micros() as u64,
                         capture_us.and_then(present_us),
                     );
+                    applied = true;
                 }
             }
         }
@@ -786,6 +798,16 @@ impl PageBackend {
                             upload_started.elapsed().as_micros() as u64,
                             capture_us.and_then(present_us),
                         );
+                    }
+                    applied = true;
+                }
+            }
+        }
+        if applied {
+            if let Some(key) = view_sessions.get(&tab) {
+                if let Some(session) = sessions.get_mut(key) {
+                    if let Err(err) = session.remote.ack_presented(tab) {
+                        debug!(?err, tab = %tab, "presentation ack failed");
                     }
                 }
             }
@@ -914,6 +936,8 @@ impl PageBackend {
                     *focused = None;
                 }
                 if let Some(session) = sessions.get_mut(&key) {
+                    // Release any un-presented frame before the tab goes away.
+                    session.remote.discard_presented(id.0);
                     session.remote.close_tab(id.0)
                 } else {
                     Ok(())
@@ -1300,10 +1324,30 @@ impl PageBackend {
                             {
                                 frame_capture_us.insert(tab_id, capture);
                             }
-                            pending_rects
-                                .entry(tab_id)
-                                .or_default()
-                                .push((x, y, width, height, rgba));
+                            // Safety net: a rect cannot be dropped without
+                            // leaving stale pixels, so a backlog is resolved by
+                            // asking for a full frame instead of growing.
+                            let overflow = {
+                                let rects = pending_rects.entry(tab_id).or_default();
+                                if rects.len() >= MAX_PENDING_RECTS {
+                                    rects.clear();
+                                    true
+                                } else {
+                                    rects.push((x, y, width, height, rgba));
+                                    false
+                                }
+                            };
+                            if overflow {
+                                if let Some(session) = sessions.get_mut(&key) {
+                                    // Release the un-presented slot first: the
+                                    // full frame below supersedes it, and Content
+                                    // must not end up with two frames in flight.
+                                    session.remote.discard_presented(tab_id);
+                                    if let Err(err) = session.remote.request_full_frame(tab_id) {
+                                        warn!(?err, tab = %tab_id, "full-frame resync failed");
+                                    }
+                                }
+                            }
                             events.push(EngineEvent::NewFrameReady {
                                 view: EngineViewId(tab_id),
                             });
