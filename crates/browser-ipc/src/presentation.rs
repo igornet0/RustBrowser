@@ -301,4 +301,53 @@ mod tests {
         assert!(t.pending_count() <= 1);
         assert!(t.stats().superseded > 0);
     }
+
+    #[test]
+    fn slow_ui_never_stalls_content() {
+        // Model the Content loop: it may send a frame only when its single
+        // in-flight slot is free. The UI presents slowly (every 80 ms), which
+        // is inside the 250 ms watchdog, so Content must keep making progress
+        // and must never be left waiting on a sequence the UI forgot.
+        let mut t = PresentationTracker::default();
+        let id = tab();
+        let mut now = Instant::now();
+        let mut in_flight: Option<u64> = None;
+        let mut sent = 0u64;
+        let mut last_present = now;
+        for _ in 0..50 {
+            // Content: emit a frame if the slot is free.
+            if in_flight.is_none() {
+                sent += 1;
+                let seq = sent;
+                in_flight = Some(seq);
+                if let Some(PresentationAction::Ack { sequence, .. }) =
+                    t.resolve(id, seq, true, now)
+                {
+                    // Superseded an older frame; Content's slot is the newest.
+                    assert_ne!(sequence, seq);
+                }
+            }
+            // UI: present every 80 ms.
+            if now.saturating_duration_since(last_present) >= Duration::from_millis(80) {
+                if let Some(PresentationAction::Ack { sequence, .. }) = t.presented(id) {
+                    assert_eq!(in_flight, Some(sequence));
+                    in_flight = None;
+                }
+                last_present = now;
+            }
+            // Watchdog: a stalled UI releases Content instead of blocking it.
+            for action in t.expire(now) {
+                if let PresentationAction::Ack { sequence, .. } = action {
+                    if in_flight == Some(sequence) {
+                        in_flight = None;
+                    }
+                }
+            }
+            now += Duration::from_millis(10);
+        }
+        assert!(sent > 1, "content made progress");
+        assert!(t.stats().presented > 0);
+        // At most one pending entry for the tab throughout.
+        assert!(t.pending_count() <= 1);
+    }
 }
