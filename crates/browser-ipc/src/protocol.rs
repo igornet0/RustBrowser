@@ -147,6 +147,11 @@ pub enum BrowserToContent {
     /// Ask content to paint + send a frame for the focused tab.
     RequestFrame {
         tab_id: TabId,
+        /// Force a full frame even when damage tracking would send a rect.
+        /// Used to resync after the UI missed a damage rect. Additive with a
+        /// serde default, so older peers treat it as `false`.
+        #[serde(default)]
+        full: bool,
     },
     /// Browser consumed (or dropped as stale) a frame. Content keeps at most one
     /// frame in flight per tab, so a slow UI naturally backpressures rendering.

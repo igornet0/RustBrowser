@@ -6,8 +6,8 @@ use crate::shm::{segment_name, FrameRing, DEFAULT_SLOTS};
 use crate::{
     content_msg_tab, listen_unix, unix_now_us, validate_content_to_browser, BrowserToContent,
     ContentToBrowser, Envelope, FrameBuffer, FrameMetrics, FrameTimings, InboundOrder,
-    InputEventMsg, IpcError, IpcReader, IpcWriter, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS,
-    PROTOCOL_VERSION,
+    InputEventMsg, IpcError, IpcReader, IpcWriter, PresentationAction, PresentationStats,
+    PresentationTracker, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS, PROTOCOL_VERSION,
 };
 use browser_core::{
     BrowserError, BrowserResult, ContentProcessId, ContentProcessManager, ContentProcessState,
@@ -116,6 +116,9 @@ pub struct RemoteContentSession {
     last_capture_us: HashMap<TabId, u64>,
     /// Phase timings of the newest resolved shared-memory frame, per tab.
     last_timings: HashMap<TabId, FrameTimings>,
+    /// Deferred frame ACKs: released when the UI applies the frame, not when
+    /// the reader resolves it (P1.4 presentation backpressure).
+    presentation: PresentationTracker,
     wake: Option<ContentWake>,
     pub pending_events: Vec<ContentToBrowser>,
     /// Replies to request/response commands (script, screenshot), keyed by `request_id`.
@@ -203,6 +206,7 @@ impl RemoteContentSession {
             frame_metrics: FrameMetrics::default(),
             last_capture_us: HashMap::new(),
             last_timings: HashMap::new(),
+            presentation: PresentationTracker::default(),
             pending_events: Vec::new(),
             pending_replies: HashMap::new(),
             crash_loop_locked: false,
@@ -490,7 +494,56 @@ impl RemoteContentSession {
     }
 
     pub fn request_frame(&mut self, tab_id: TabId) -> BrowserResult<()> {
-        self.send(BrowserToContent::RequestFrame { tab_id })
+        self.send(BrowserToContent::RequestFrame {
+            tab_id,
+            full: false,
+        })
+    }
+
+    /// Ask Content for a full frame, bypassing damage tracking. Used when the
+    /// UI had to drop un-applied damage rects and needs a clean base.
+    pub fn request_full_frame(&mut self, tab_id: TabId) -> BrowserResult<()> {
+        self.send(BrowserToContent::RequestFrame {
+            tab_id,
+            full: true,
+        })
+    }
+
+    /// The UI applied the newest frame for `tab` to its texture. Releases
+    /// Content's single in-flight slot (presentation-aware backpressure).
+    pub fn ack_presented(&mut self, tab_id: TabId) -> BrowserResult<()> {
+        if let Some(PresentationAction::Ack { tab, sequence }) =
+            self.presentation.presented(tab_id)
+        {
+            self.send(BrowserToContent::FrameAck {
+                tab_id: tab,
+                sequence,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The frame will never be presented (tab/view closed). Release the slot
+    /// without counting a presentation.
+    pub fn discard_presented(&mut self, tab_id: TabId) {
+        if let Some(PresentationAction::Ack { tab, sequence }) =
+            self.presentation.discard(tab_id)
+        {
+            if let Err(err) = self.send(BrowserToContent::FrameAck {
+                tab_id: tab,
+                sequence,
+            }) {
+                warn!(?err, tab = %tab, "discard frame ack failed");
+            }
+        }
+    }
+
+    pub fn presentation_stats(&self) -> PresentationStats {
+        self.presentation.stats()
+    }
+
+    pub fn presentation_pending(&self, tab_id: TabId) -> Option<u64> {
+        self.presentation.pending_sequence(tab_id)
     }
 
     /// P1.2 diagnostics: `(write, read)` ring counters when frames travel
@@ -569,9 +622,39 @@ impl RemoteContentSession {
 
     pub fn poll(&mut self) -> BrowserResult<Vec<ContentToBrowser>> {
         self.pump_reader()?;
+        self.expire_presentation();
         self.maybe_heartbeat()?;
         self.check_liveness()?;
         Ok(std::mem::take(&mut self.pending_events))
+    }
+
+    /// Watchdog for frames the UI never presented (hidden window, background
+    /// tab): ack them so Content does not wait, and request a full resync when
+    /// a damage rect was missed. Content's own 500 ms in-flight expiry is the
+    /// hard backstop if this message is lost.
+    fn expire_presentation(&mut self) {
+        let actions = self.presentation.expire(Instant::now());
+        for action in actions {
+            let (msg, what) = match action {
+                PresentationAction::Ack { tab, sequence } => (
+                    BrowserToContent::FrameAck {
+                        tab_id: tab,
+                        sequence,
+                    },
+                    "presentation timeout ack",
+                ),
+                PresentationAction::RequestFull { tab } => (
+                    BrowserToContent::RequestFrame {
+                        tab_id: tab,
+                        full: true,
+                    },
+                    "presentation resync",
+                ),
+            };
+            if let Err(err) = self.send(msg) {
+                warn!(?err, what, "presentation watchdog send failed");
+            }
+        }
     }
 
     fn pump_reader(&mut self) -> BrowserResult<()> {
@@ -581,19 +664,27 @@ impl RemoteContentSession {
             return Ok(());
         };
         let mut keep_rx = true;
-        let mut frame_acks: HashMap<TabId, u64> = HashMap::new();
+        // Immediate acks: frames dropped before they became a UI payload, plus
+        // frames superseded by a newer one. Resolved frames are deferred until
+        // the UI presents them (P1.4).
+        let mut frame_acks: Vec<(TabId, u64)> = Vec::new();
         loop {
             match rx.try_recv() {
                 Ok(Ok(env)) => {
-                    // Acknowledge every frame we read, even if ordering drops it:
-                    // otherwise Content would wait forever for a stale frame.
-                    if let ContentToBrowser::Frame { tab_id, .. }
-                    | ContentToBrowser::FrameRect { tab_id, .. }
-                    | ContentToBrowser::FrameReady { tab_id, .. } = &env.payload
-                    {
-                        frame_acks.insert(*tab_id, env.sequence);
-                    }
+                    let frame_tab = if matches!(
+                        &env.payload,
+                        ContentToBrowser::Frame { .. }
+                            | ContentToBrowser::FrameRect { .. }
+                            | ContentToBrowser::FrameReady { .. }
+                    ) {
+                        content_msg_tab(&env.payload)
+                    } else {
+                        None
+                    };
                     if let Err(err) = validate_content_to_browser(&env.payload) {
+                        if let Some(tab) = frame_tab {
+                            frame_acks.push((tab, env.sequence));
+                        }
                         warn!(%err, "dropping invalid content message");
                         continue;
                     }
@@ -603,6 +694,9 @@ impl RemoteContentSession {
                         content_msg_tab(&env.payload),
                     ) {
                         Ok(false) => {
+                            if let Some(tab) = frame_tab {
+                                frame_acks.push((tab, env.sequence));
+                            }
                             warn!(
                                 generation = env.generation,
                                 sequence = env.sequence,
@@ -611,6 +705,9 @@ impl RemoteContentSession {
                             continue;
                         }
                         Err(err) => {
+                            if let Some(tab) = frame_tab {
+                                frame_acks.push((tab, env.sequence));
+                            }
                             warn!(%err, "dropping content event (generation/sequence)");
                             continue;
                         }
@@ -684,6 +781,12 @@ impl RemoteContentSession {
                                             "frame metrics"
                                         );
                                     }
+                                    self.defer_frame(
+                                        tab_id,
+                                        env.sequence,
+                                        rect,
+                                        &mut frame_acks,
+                                    );
                                     if rect {
                                         ContentToBrowser::FrameRect {
                                             tab_id,
@@ -706,6 +809,7 @@ impl RemoteContentSession {
                                 }
                                 Some(frame) => {
                                     self.frame_metrics.note_mismatched();
+                                    frame_acks.push((tab_id, env.sequence));
                                     warn!(
                                         tab = %tab_id,
                                         counter,
@@ -717,6 +821,7 @@ impl RemoteContentSession {
                                 None => {
                                     // Slot reused or torn: the newer frame wins.
                                     self.frame_metrics.note_stale();
+                                    frame_acks.push((tab_id, env.sequence));
                                     debug!(tab = %tab_id, counter, "stale shm frame dropped");
                                     continue;
                                 }
@@ -726,10 +831,11 @@ impl RemoteContentSession {
                             // Binary fallback: no in-process consume
                             // measurement and no capture timestamp in the v8
                             // frame header.
-                            if matches!(
-                                other,
-                                ContentToBrowser::Frame { .. } | ContentToBrowser::FrameRect { .. }
-                            ) {
+                            if let ContentToBrowser::Frame { tab_id, .. }
+                            | ContentToBrowser::FrameRect { tab_id, .. } = &other
+                            {
+                                let rect = matches!(&other, ContentToBrowser::FrameRect { .. });
+                                self.defer_frame(*tab_id, env.sequence, rect, &mut frame_acks);
                                 self.frame_metrics.note_resolved(None, None);
                             }
                             other
@@ -786,6 +892,24 @@ impl RemoteContentSession {
             }
         }
         Ok(())
+    }
+
+    /// Record a resolved frame as awaiting presentation. If it supersedes an
+    /// older un-presented frame for the same tab, queue an ack for the old
+    /// sequence so Content does not wait on a frame the UI will never apply.
+    fn defer_frame(
+        &mut self,
+        tab: TabId,
+        sequence: u64,
+        rect: bool,
+        immediate: &mut Vec<(TabId, u64)>,
+    ) {
+        if let Some(PresentationAction::Ack { tab, sequence }) =
+            self.presentation
+                .resolve(tab, sequence, rect, Instant::now())
+        {
+            immediate.push((tab, sequence));
+        }
     }
 
     fn maybe_heartbeat(&mut self) -> BrowserResult<()> {
@@ -918,6 +1042,9 @@ impl RemoteContentSession {
         self.process_id = new_id;
         self.generation = self.manager.generation_of(new_id).unwrap_or(1);
         self.inbound.reset(self.generation);
+        // Old-generation frames will never be presented; drop their deferred
+        // acks rather than sending them to the new process.
+        self.presentation = PresentationTracker::default();
         self.next_sequence = 1;
         self.accept_hello(listener)?;
         self.pending_events.push(ContentToBrowser::Error {

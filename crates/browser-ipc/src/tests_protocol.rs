@@ -210,7 +210,10 @@ fn roundtrip_browser_to_content_nav_and_input() {
         BrowserToContent::SuspendTab { tab_id },
         BrowserToContent::ResumeTab { tab_id },
         BrowserToContent::CloseTab { tab_id },
-        BrowserToContent::RequestFrame { tab_id },
+        BrowserToContent::RequestFrame {
+            tab_id,
+            full: false,
+        },
         BrowserToContent::SetNetworkRoute {
             mode: crate::NetworkRouteMsg::Direct,
         },
@@ -329,6 +332,17 @@ fn frame_ready_without_timings_deserializes_as_default() {
         ContentToBrowser::FrameReady { timings, .. } => {
             assert_eq!(timings, crate::FrameTimings::default());
         }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn request_frame_without_full_flag_defaults_false() {
+    // Forward/backward compatibility: an older Browser build omits `full`.
+    let json = r#"{"RequestFrame":{"tab_id":"0123456789abcdef0123456789abcdef"}}"#;
+    let msg: BrowserToContent = serde_json::from_str(json).unwrap();
+    match msg {
+        BrowserToContent::RequestFrame { full, .. } => assert!(!full),
         other => panic!("unexpected payload: {other:?}"),
     }
 }

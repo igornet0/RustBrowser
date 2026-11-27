@@ -1162,7 +1162,12 @@ pub fn run_content_process(
                     BrowserToContent::Input { tab_id, event } => {
                         runtime.handle_input(tab_id, event);
                     }
-                    BrowserToContent::RequestFrame { tab_id } => {
+                    BrowserToContent::RequestFrame { tab_id, full } => {
+                        if full {
+                            // Resync: forget the damage baseline so classify_frame
+                            // emits a full frame instead of another rect.
+                            runtime.prev_frame = None;
+                        }
                         if let Some((frame, mut timings)) = runtime.capture_frame(tab_id) {
                             let (update, diff_us) = runtime.classify_frame(tab_id, frame);
                             timings.diff_us = diff_us;

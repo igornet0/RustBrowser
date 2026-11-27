@@ -6,6 +6,7 @@
 //! Do not send Servo/`WebView`/`Rc` types — only serializable protocol messages.
 
 pub mod metrics;
+mod presentation;
 mod protocol;
 pub mod session;
 pub mod shm;
@@ -30,6 +31,9 @@ pub(crate) mod bytes_b64 {
 pub use metrics::{
     elapsed_us, unix_now_us, FrameMetrics, FrameMetricsSnapshot, FrameTimings, LatencyStats,
     UiMetrics, UiMetricsSnapshot,
+};
+pub use presentation::{
+    PresentationAction, PresentationStats, PresentationTracker, DEFAULT_ACK_TIMEOUT,
 };
 pub use protocol::{
     content_msg_tab, BrowserToContent, ContentToBrowser, CookieInfo, Envelope, FrameBuffer,
