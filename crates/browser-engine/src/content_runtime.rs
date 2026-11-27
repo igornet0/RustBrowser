@@ -46,6 +46,34 @@ pub struct ContentOptions {
     pub proxy_url: Option<String>,
 }
 
+/// Minimum spacing between automatically pushed frames on the dirty path.
+///
+/// The default is 16 ms (a 60 fps ceiling). The readback measurements in
+/// `docs/P1_BENCHMARK.md` show ~4–10 ms up to the 3 MP default, so a 60 fps
+/// budget fits common viewports; larger frames simply take longer between
+/// captures. The dirty flag plus the single-frame-in-flight gate bound the
+/// work either way, so a slower readback delays the next capture instead of
+/// queueing stale frames. Set `RUST_BROWSER_FRAME_INTERVAL_MS=33` to restore
+/// the previous ~30 fps / lower-CPU behaviour.
+const DEFAULT_FRAME_INTERVAL_MS: u64 = 16;
+const MIN_FRAME_INTERVAL_MS: u64 = 8;
+const MAX_FRAME_INTERVAL_MS: u64 = 500;
+
+/// Clamp a raw millisecond value (or the default) into the supported range.
+fn frame_interval_from_ms(raw: Option<u64>) -> Duration {
+    Duration::from_millis(
+        raw.unwrap_or(DEFAULT_FRAME_INTERVAL_MS)
+            .clamp(MIN_FRAME_INTERVAL_MS, MAX_FRAME_INTERVAL_MS),
+    )
+}
+
+fn frame_interval_from_env() -> Duration {
+    let raw = std::env::var("RUST_BROWSER_FRAME_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    frame_interval_from_ms(raw)
+}
+
 struct WakeFlag(Arc<AtomicBool>);
 
 impl servo::EventLoopWaker for WakeFlag {
@@ -265,6 +293,8 @@ struct ContentRuntime {
     scale: f64,
     wake: Arc<AtomicBool>,
     last_frame: Instant,
+    /// Minimum spacing between dirty-path frames (`RUST_BROWSER_FRAME_INTERVAL_MS`).
+    frame_interval: Duration,
     /// At most one unacknowledged frame per tab (single-frame-in-flight backpressure).
     frame_in_flight: Option<(TabId, u64, Instant)>,
     dropped_frames: u64,
@@ -367,6 +397,11 @@ impl ContentRuntime {
             Some(manager)
         };
 
+        let frame_interval = frame_interval_from_env();
+        info!(
+            interval_ms = frame_interval.as_millis(),
+            "content dirty-frame push interval"
+        );
         Ok(Self {
             servo,
             options,
@@ -379,6 +414,7 @@ impl ContentRuntime {
             scale: 1.0,
             wake,
             last_frame: Instant::now(),
+            frame_interval,
             frame_in_flight: None,
             dropped_frames: 0,
             sent_frames: 0,
@@ -1290,7 +1326,7 @@ pub fn run_content_process(
         // Throttled automatic frame for focused tab (not needed for headless automation).
         let dirty =
             !runtime.options.automation && runtime.shared.dirty.lock().map(|d| *d).unwrap_or(false);
-        if dirty && runtime.last_frame.elapsed() > Duration::from_millis(33) {
+        if dirty && runtime.last_frame.elapsed() > runtime.frame_interval {
             if let Some(tab_id) = runtime.focused {
                 // Single-frame-in-flight: never spend a readback on a frame the
                 // browser has not consumed yet. A lost ack must not freeze the
@@ -1479,6 +1515,23 @@ fn encode_png_base64(img: &servo::RgbaImage) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_interval_defaults_and_clamps() {
+        assert_eq!(
+            frame_interval_from_ms(None),
+            Duration::from_millis(DEFAULT_FRAME_INTERVAL_MS)
+        );
+        assert_eq!(frame_interval_from_ms(Some(16)), Duration::from_millis(16));
+        assert_eq!(
+            frame_interval_from_ms(Some(0)),
+            Duration::from_millis(MIN_FRAME_INTERVAL_MS)
+        );
+        assert_eq!(
+            frame_interval_from_ms(Some(10_000)),
+            Duration::from_millis(MAX_FRAME_INTERVAL_MS)
+        );
+    }
 
     #[test]
     fn cookies_roundtrip_through_ipc_records() {

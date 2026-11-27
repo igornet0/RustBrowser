@@ -90,6 +90,35 @@ fn isolation_env_flag() {
     std::env::remove_var("RUST_BROWSER_CONTENT");
 }
 
+/// Content is spawned with `env_clear`, so the frame-pacing knob must be
+/// forwarded explicitly. A probe script stands in for the content binary.
+#[test]
+fn frame_interval_env_is_forwarded_to_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (content, sock_dir) = temp_dirs();
+    let out = content.join("interval.txt");
+    let probe = content.join("probe.sh");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\nprintf '%s' \"$RUST_BROWSER_FRAME_INTERVAL_MS\" > {}\n", out.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::env::set_var("RUST_BROWSER_FRAME_INTERVAL_MS", "16");
+    let mut mgr = ContentProcessManager::new(content, sock_dir, probe).unwrap();
+    mgr.spawn_with_id(ContentProcessId::new()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !out.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let forwarded = std::fs::read_to_string(&out).unwrap_or_default();
+    std::env::remove_var("RUST_BROWSER_FRAME_INTERVAL_MS");
+    assert_eq!(forwarded, "16");
+}
+
 /// Spawn real content process, hello handshake, kill it, ensure browser-side detect.
 #[test]
 #[ignore = "requires built rust-browser binary with Servo; run: cargo build -p browser-app && cargo test -p browser-core --test p1_process -- --ignored"]

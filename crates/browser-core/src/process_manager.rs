@@ -251,6 +251,11 @@ impl ContentProcessManager {
         if let Some(name) = &self.frame_shm {
             cmd.env("RUST_BROWSER_FRAME_SHM", name);
         }
+        // Content is spawned with `env_clear`, so the pacing knob has to be
+        // forwarded explicitly. Content clamps it into 8–500 ms.
+        if let Ok(v) = std::env::var("RUST_BROWSER_FRAME_INTERVAL_MS") {
+            cmd.env("RUST_BROWSER_FRAME_INTERVAL_MS", v);
+        }
 
         #[cfg(target_os = "macos")]
         {

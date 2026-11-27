@@ -269,6 +269,17 @@ RUST_BROWSER_FRAME_MAX_PIXELS=14745600 \
   cargo test -p browser-ipc --release --test p1_first_frame_phases -- --ignored --nocapture
 ```
 
+### Frame pacing ceiling (code finding, not yet GUI-validated)
+
+The automatic push path had a hard-coded 33 ms floor between dirty frames,
+which caps a continuously repainting page at ~30 fps regardless of how fast the
+transport is. It is now `RUST_BROWSER_FRAME_INTERVAL_MS` (default 16, clamped
+8–500). Given the measured readback of 4–10 ms up to the 3 MP default, the
+default now allows 60 fps at common viewports; a slow 5K readback simply spaces
+captures out via the single-frame-in-flight gate. `RUST_BROWSER_FRAME_INTERVAL_MS=33`
+restores the old behaviour. The GUI loop has not been validated in this
+environment, so this default is the one result that still needs a desktop run.
+
 ### End-to-end harness (needs a graphical session)
 
 ```bash

@@ -116,6 +116,27 @@ as `RemoteContentSession::frame_metrics()`, `PageBackend::ui_metrics()`, and in
 the end-to-end tests. A stale shared-memory notification is counted separately
 (`stale`), as is a full frame superseded before the UI uploaded it (`dropped`).
 
+### Frame pacing
+
+The UI does **not** call `RequestFrame` per egui paint: on Retina that forces a
+readback even when nothing changed and starves the content event loop. Content
+instead pushes a frame when Servo reports new damage (`notify_new_frame_ready`)
+and at most one frame is in flight per tab. That push path had a hard-coded
+33 ms floor, i.e. a ~30 fps ceiling for any continuously repainting page, so a
+60 fps target was unreachable by construction. The floor is now
+`RUST_BROWSER_FRAME_INTERVAL_MS` (default 16, clamped 8–500). The default is 16
+because the measured readback is ~4–10 ms up to the 3 MP default, which fits a
+16 ms budget; `33` restores the old ~30 fps / lower-CPU behaviour. This is the
+one pacing change that still needs a GUI run to confirm the steady-state
+numbers — the readback measurement is per-frame, not a full loop.
+
+The dirty flag and the single-frame-in-flight gate bound the work regardless of
+the interval: a 5K readback (~30–50 ms) simply delays the next capture instead
+of queueing stale frames. The Browser forwards the value to Content explicitly
+because Content runs with `env_clear`. `RequestFrame` still exists for
+automation and tests, but it bypasses the dirty check and the in-flight gate,
+so it must not be driven per UI paint.
+
 ## End-to-end
 
 `cargo test -p browser-ipc --test p1_shm_e2e -- --ignored --nocapture` starts a
@@ -133,6 +154,7 @@ be run from Terminal.app or a real desktop session.
 | `RUST_BROWSER_FRAME_SHM` | on | `0`/`off`/`false` → binary v8 frames only |
 | `RUST_BROWSER_FRAME_SHM_SLOTS` | `2` | ring depth, clamped to 2–4 |
 | `RUST_BROWSER_FRAME_MAX_PIXELS` | `3000000` | framebuffer/slot budget; `3686400` = full 1440p, `14745600` = full 5120×2880 |
+| `RUST_BROWSER_FRAME_INTERVAL_MS` | `16` | minimum spacing between dirty-path pushes (clamped 8–500); `33` restores ~30 fps |
 
 Failure handling is per-frame and fail-open:
 
@@ -169,7 +191,9 @@ is unlinked by its owner. No new file descriptors cross the process boundary
   `send_update` (ring first, socket fallback), per-phase timings.
 * `crates/browser-ui/src/page_backend.rs` — upload/presentation metrics and
   dropped-frame accounting.
-* `crates/browser-core/src/process_manager.rs` — `frame_shm` env plumbing.
+* `crates/browser-core/src/process_manager.rs` — `frame_shm` env plumbing and
+  explicit forwarding of `RUST_BROWSER_FRAME_INTERVAL_MS` (Content runs with
+  `env_clear`).
 * `crates/browser-ipc/tests/shm_ring.rs` — roundtrip, generation mismatch,
   backpressure/stale slot, oversized frame, restart rewind, cross-process
   publish + writer-exit survival.
@@ -191,7 +215,31 @@ is unlinked by its owner. No new file descriptors cross the process boundary
 * Browser/Content CPU split via Activity Monitor (first-frame RSS is in
   `P1_BENCHMARK.md`; the transport split is in the table above).
 * Readback and texture-upload cost at full 5120×2880. First-frame readback is
-  measured (~30 ms at 5K, ~10 ms at the 3 MP cap; see `P1_BENCHMARK.md`), but
-  steady-state readback and UI texture upload still require Servo/WebRender in
-  the egui loop.
+  measured (~30–50 ms at 5K, ~8–10 ms at the 3 MP cap; see
+  `P1_BENCHMARK.md`), but steady-state readback and UI texture upload still
+  require Servo/WebRender in the egui loop.
+
+## Readback is the bottleneck: async / hardware options
+
+The first-frame table makes the ordering unambiguous: at the 3 MP default,
+`readback_us` is 8–10 ms while `diff_us` + `publish_us` together are ~1–2 ms
+(≈10 % of end-to-end). Therefore:
+
+* **Multi-rect transport stays deferred.** It would attack the 1–2 ms slice,
+  not the 8–10 ms one.
+* **Worker-thread diff/extract is not worth it.** The buffer is a plain
+  `Vec<u8>` and could be moved, but the measured cost is already small and the
+  copy into the ring (`publish`) is on the same path.
+* **Worker-thread readback is not a small change.** `RenderingContext` is
+  `!Send` (`Rc`, `RefCell`, `glow`), and `read_to_image` reads the GL surface
+  bound to the Servo thread. Moving it off-thread needs a second GL
+  context/PBO or an IOSurface handoff — i.e. the P2 zero-copy design, not a
+  refactor of the current loop.
+* **The real fix is the hardware path (P2).** A `RenderingContext` that exposes
+  the rendered texture (`create_texture`) and hands the Browser an IOSurface
+  would remove the CPU copy and the `publish` copy entirely. That is gated on
+  the GUI run confirming texture upload/presentation costs, per the plan.
+
+Until then the default 3 MP cap is the lever that keeps readback under the
+16 ms frame budget at common viewports.
 
