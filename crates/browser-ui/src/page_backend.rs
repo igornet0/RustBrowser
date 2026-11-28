@@ -9,8 +9,9 @@ use browser_engine::{
 };
 use browser_ipc::RemoteContentSession;
 use browser_ipc::{
-    clamp_frame_size, pixels_for_slot, unix_now_us, ContentToBrowser, ContentWake, FrameBuffer,
-    InputEventMsg, UiMetrics, MAX_IPC_FRAME_PIXELS,
+    clamp_frame_size, pixels_for_slot, queue_rect_bounded, unix_now_us, ContentToBrowser,
+    ContentWake, FrameBuffer, InputEventMsg, UiMetrics, MAX_IPC_FRAME_PIXELS,
+    MAX_PENDING_RECTS,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,10 +28,6 @@ use winit::raw_window_handle::{DisplayHandle, WindowHandle};
 
 /// Cursor moves are coalesced to ~125 Hz; only the last position matters.
 const MOUSE_COALESCE: Duration = Duration::from_millis(8);
-/// Hard cap on queued damage rects per tab. With presentation-aware ACKs there
-/// should be at most one un-presented frame per tab; this is a safety net that
-/// turns a pathological backlog into a full-frame resync instead of growth.
-const MAX_PENDING_RECTS: usize = 8;
 /// Window resizes are throttled to ~30 Hz with a trailing send.
 const VIEWPORT_DEBOUNCE: Duration = Duration::from_millis(33);
 
@@ -1329,13 +1326,7 @@ impl PageBackend {
                             // asking for a full frame instead of growing.
                             let overflow = {
                                 let rects = pending_rects.entry(tab_id).or_default();
-                                if rects.len() >= MAX_PENDING_RECTS {
-                                    rects.clear();
-                                    true
-                                } else {
-                                    rects.push((x, y, width, height, rgba));
-                                    false
-                                }
+                                queue_rect_bounded(rects, (x, y, width, height, rgba), MAX_PENDING_RECTS)
                             };
                             if overflow {
                                 if let Some(session) = sessions.get_mut(&key) {
