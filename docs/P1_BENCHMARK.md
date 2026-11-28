@@ -333,6 +333,82 @@ full resync every ~250 ms instead of blocking Content. That is the intended
 failure mode — recover pixels, never wait forever. It still needs the desktop
 GUI run to quantify how often the watchdog fires under real texture upload.
 
+## P1.5: audit, stress model, and readback research
+
+### Audit fixes
+
+Reviewing P1.4 against the concurrent paths found three defects, all fixed:
+
+| Defect | Fix |
+| --- | --- |
+| `classify_frame_inner` advanced `prev_frame` *before* `send_update`; a failed/`None` send left the damage baseline ahead of what Browser received, so the next rect was diffed against an unseen frame | `runtime.prev_frame = None` on every unsuccessful `RequestFrame`/dirty send, forcing the next capture to be a full frame |
+| `last_capture_us` / `last_timings` survived a Content respawn, so a tab's latency mixed old-generation numbers | `respawn_and_restore` clears both |
+| The watchdog deadline was invisible to the idle loop, which slept up to 2 s, so a hidden window's 250 ms expiry could fire late | `PresentationTracker::next_deadline()`; `next_heartbeat_in` now takes `min(heartbeat, deadline)` |
+
+The bounded rect queue is now a shared helper (`queue_rect_bounded`,
+`MAX_PENDING_RECTS`) so the UI and the stress model exercise the same code.
+
+### Deterministic stress model
+
+`crates/browser-ipc/tests/p1_presentation_stress.rs` models the Content
+single-in-flight loop, the real `PresentationTracker`, a lossy/delayed wire,
+reordering ACKs, a slow UI, tab switches, layout changes (full frames), rect
+overflow and window hide/show. Over 20 s of simulated chaos per seed it asserts:
+
+* at most one un-presented frame per tab and at most `MAX_PENDING_RECTS` queued
+  rects (bounded state, no growth);
+* Content keeps sending and the UI keeps presenting (no deadlock);
+* after the chaos stops, every tab converges to a texture byte-identical to the
+  page (no lost change).
+
+A hidden-window test runs 10 s with no paint and confirms the watchdog alone
+drains pending state, then re-shows and converges.
+
+```bash
+cargo test -p browser-ipc --test p1_presentation_stress -- --nocapture
+```
+
+This is a model, not the production loops (those need Servo and are private),
+but the tracker and rect helper are the real implementations.
+
+### Readback prototype
+
+`crates/browser-engine/tests/readback_bench.rs` compares three CPU readback
+paths on the macOS `SoftwareRenderingContext` (CGL, IOSurface-backed, Apple M4,
+`GL 4.1 Metal 90.5`). The surface is cleared once; the benchmark measures
+GPU→CPU transfer plus userspace copies, which scale with buffer size.
+
+| Viewport | Bytes | `read_to_image` (clone+flip) | `read_pixels` → reused buffer | PBO + fence (double-buffered) |
+| --- | --- | --- | --- | --- |
+| 2304×1296 (3 MP cap) | 11.4 MiB | 2.62 ms | 0.81 ms | **0.31 ms** |
+| 2560×1440 | 14.1 MiB | 3.49 ms | 1.06 ms | **0.47 ms** |
+| 5120×2880 (5K) | 56.2 MiB | 14.08 ms | 4.19 ms | **1.67 ms** |
+
+Mean over 10 iterations, release build; fence wait is ~0.01 ms because the
+double buffer gives the transfer a full iteration to complete.
+
+Findings:
+
+* PBO and fence sync are **core in GL 4.1** even though `supported_extensions()`
+  reports `GL_ARB_pixel_buffer_object` / `GL_ARB_sync` as absent. The probe must
+  attempt the path, not gate on the extension string.
+* The production `read_to_image` costs 8× the PBO path at 5K and ~2× at 3 MP;
+  the clone + per-row flip dominate the non-GL part. At the default 3 MP cap,
+  dropping the clone/flip alone saves ~1.8 ms per frame.
+* PBO + fence is the only path with headroom at 5K: 1.67 ms vs the 16 ms frame
+  budget, where the current path is 14 ms of the budget on transfer alone.
+
+Recommendation: prototype the PBO path behind a flag before productionising it.
+It needs a `gleam` fence handle, a double buffer, and a synchronous map/copy
+step; the measured win (up to ~10 ms/frame at 5K, ~2 ms at 3 MP) is real but the
+integration touches the readback → publish path, so it stays research until a
+GUI run confirms the win under a real Servo paint. No async readback was merged.
+
+```bash
+# one context per process (the Metal GL driver can crash on repeated contexts)
+RB_READBACK_SIZE=2304x1296 cargo test -p browser-engine --release --test readback_bench -- --ignored --nocapture
+```
+
 ## How to re-run
 
 ```bash
@@ -358,6 +434,12 @@ cargo test -p browser-ipc --release --test p1_frame_bench p1_adaptive_slot_bench
 
 # P1.3 end-to-end phase metrics: 4 viewports, 3 tabs, scroll+resize (GUI session)
 cargo test -p browser-ipc --release --test p1_e2e_metrics -- --ignored --nocapture
+
+# P1.5 deterministic presentation stress (headless, no GUI)
+cargo test -p browser-ipc --test p1_presentation_stress -- --nocapture
+
+# P1.5 readback research: one GL context per process, pick a size
+RB_READBACK_SIZE=2304x1296 cargo test -p browser-engine --release --test readback_bench -- --ignored --nocapture
 
 # P1.2 end-to-end with a real content process (needs a graphical session)
 cargo test -p browser-ipc --test p1_shm_e2e -- --ignored --nocapture

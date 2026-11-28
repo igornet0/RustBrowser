@@ -308,3 +308,43 @@ Content. That is the intended failure mode: recover the pixels, never block.
 Until then the default 3 MP cap is the lever that keeps readback under the
 16 ms frame budget at common viewports.
 
+### P1.5: audit fixes and stress model
+
+Three P1.4 defects were found in review and fixed:
+
+* `classify_frame_inner` advanced `prev_frame` before `send_update`. A failed or
+  skipped send left the damage baseline ahead of what Browser received, so the
+  next rect was diffed against a frame the UI never got. Every unsuccessful
+  send now sets `prev_frame = None`, forcing a full frame.
+* `last_capture_us` / `last_timings` were not cleared on a Content respawn, so a
+  tab's latency mixed old-generation numbers. `respawn_and_restore` now clears
+  them.
+* The watchdog deadline was invisible to the idle sleep (up to 2 s), so a hidden
+  window's 250 ms expiry could fire late. `PresentationTracker::next_deadline()`
+  is now folded into `next_heartbeat_in()` via `min`.
+
+The bounded rect queue is a shared helper (`queue_rect_bounded`,
+`MAX_PENDING_RECTS`) used by both `PageBackend` and the stress model.
+
+`crates/browser-ipc/tests/p1_presentation_stress.rs` models the Content
+single-in-flight loop, the real `PresentationTracker`, a lossy/delayed wire,
+reordering ACKs, a slow UI, tab switches, layout changes, rect overflow and
+window hide/show. It asserts bounded pending state (≤ 1 per tab, ≤ 8 rects), no
+deadlock under a slower UI, and byte-exact convergence after the chaos stops.
+A hidden-window run confirms the watchdog drains pending state with no paint.
+
+### Readback: PBO + fence prototype
+
+A headless benchmark (`crates/browser-engine/tests/readback_bench.rs`) measured
+the CPU readback paths on the macOS CGL/IOSurface context (Apple M4, GL 4.1
+Metal). At 3 MP the production `read_to_image` takes 2.62 ms, a reused-buffer
+`read_pixels` 0.81 ms, and a double-buffered PBO + fence 0.31 ms. At 5K the
+numbers are 14.08 / 4.19 / 1.67 ms. The clone + vertical flip inside
+`read_to_image` are most of the non-GL cost. PBO/fence are core GL 4.1 even
+though the extension string omits them, so the probe must attempt the path.
+
+The win is real (≈ 2 ms/frame at 3 MP, ≈ 12 ms at 5K) but integrating it touches
+the readback → publish path, so it stays a prototype until a GUI run confirms it
+under a real Servo paint. Nothing async was merged. Details and the full table
+are in `docs/P1_BENCHMARK.md` (P1.5).
+
