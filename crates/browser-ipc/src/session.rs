@@ -931,10 +931,20 @@ impl RemoteContentSession {
                 .restart_after
                 .map(|at| at.saturating_duration_since(Instant::now()));
         }
-        Some(
-            self.heartbeat_every
-                .saturating_sub(self.last_heartbeat_sent.elapsed()),
-        )
+        let heartbeat = self
+            .heartbeat_every
+            .saturating_sub(self.last_heartbeat_sent.elapsed());
+        // A pending un-presented frame must wake the UI at the watchdog
+        // deadline, otherwise a hidden window sleeps for the full heartbeat
+        // interval and Content pays its 500 ms in-flight expiry (a wasted
+        // readback) for every frame.
+        let now = Instant::now();
+        let presentation = self
+            .presentation
+            .next_deadline()
+            .map(|at| at.saturating_duration_since(now))
+            .unwrap_or(heartbeat);
+        Some(heartbeat.min(presentation))
     }
 
     fn check_liveness(&mut self) -> BrowserResult<()> {
@@ -1043,8 +1053,11 @@ impl RemoteContentSession {
         self.generation = self.manager.generation_of(new_id).unwrap_or(1);
         self.inbound.reset(self.generation);
         // Old-generation frames will never be presented; drop their deferred
-        // acks rather than sending them to the new process.
+        // acks rather than sending them to the new process. Capture timings
+        // also belong to the old process and would poison UI latency.
         self.presentation = PresentationTracker::default();
+        self.last_capture_us.clear();
+        self.last_timings.clear();
         self.next_sequence = 1;
         self.accept_hello(listener)?;
         self.pending_events.push(ContentToBrowser::Error {

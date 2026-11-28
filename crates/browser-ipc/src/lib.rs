@@ -33,7 +33,8 @@ pub use metrics::{
     UiMetrics, UiMetricsSnapshot,
 };
 pub use presentation::{
-    PresentationAction, PresentationStats, PresentationTracker, DEFAULT_ACK_TIMEOUT,
+    queue_rect_bounded, PresentationAction, PresentationStats, PresentationTracker,
+    DEFAULT_ACK_TIMEOUT, MAX_PENDING_RECTS,
 };
 pub use protocol::{
     content_msg_tab, BrowserToContent, ContentToBrowser, CookieInfo, Envelope, FrameBuffer,

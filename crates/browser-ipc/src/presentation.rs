@@ -21,6 +21,24 @@ use std::time::{Duration, Instant};
 /// the watchdog acks it. Content's own 500 ms expiry is the hard backstop.
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Hard cap on queued damage rects per tab. With presentation-aware ACKs there
+/// is at most one un-presented frame per tab, so this is a safety net: a
+/// pathological backlog is turned into a full-frame resync instead of growth.
+pub const MAX_PENDING_RECTS: usize = 8;
+
+/// Append a damage rect to a bounded queue. Returns `true` when the queue
+/// overflowed: the caller must then discard the un-presented frame and request
+/// a full frame, because a rect cannot be dropped without leaving stale pixels.
+pub fn queue_rect_bounded<T>(queue: &mut Vec<T>, rect: T, max: usize) -> bool {
+    if queue.len() >= max {
+        queue.clear();
+        true
+    } else {
+        queue.push(rect);
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Pending {
     sequence: u64,
@@ -151,6 +169,16 @@ impl PresentationTracker {
 
     pub fn pending_sequence(&self, tab: TabId) -> Option<u64> {
         self.pending.get(&tab).map(|p| p.sequence)
+    }
+
+    /// Earliest instant at which [`Self::expire`] will emit an action. The UI
+    /// loop uses this to wake a hidden/background window before Content's own
+    /// 500 ms in-flight expiry, instead of waiting for the 2 s heartbeat.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending
+            .values()
+            .map(|p| p.since + self.timeout)
+            .min()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -300,6 +328,91 @@ mod tests {
         }
         assert!(t.pending_count() <= 1);
         assert!(t.stats().superseded > 0);
+    }
+
+    #[test]
+    fn next_deadline_tracks_earliest_pending() {
+        let mut t = PresentationTracker::with_timeout(Duration::from_millis(100));
+        let a = tab();
+        let b = tab();
+        let start = Instant::now();
+        assert_eq!(t.next_deadline(), None);
+        t.resolve(a, 1, false, start);
+        assert_eq!(t.next_deadline(), Some(start + Duration::from_millis(100)));
+        t.resolve(b, 2, false, start + Duration::from_millis(40));
+        // `a` is still the earliest.
+        assert_eq!(t.next_deadline(), Some(start + Duration::from_millis(100)));
+        t.presented(a);
+        assert_eq!(
+            t.next_deadline(),
+            Some(start + Duration::from_millis(140))
+        );
+    }
+
+    #[test]
+    fn expire_then_present_is_a_noop() {
+        // Race between the watchdog and the paint path in the same tick: once
+        // the watchdog removed the entry, presenting must not emit a second
+        // ack for the same sequence.
+        let mut t = PresentationTracker::with_timeout(Duration::from_millis(10));
+        let id = tab();
+        let start = Instant::now();
+        t.resolve(id, 4, true, start);
+        let actions = t.expire(start + Duration::from_millis(11));
+        assert_eq!(actions.len(), 2); // Ack + RequestFull
+        assert_eq!(t.presented(id), None);
+        assert_eq!(t.stats().timed_out, 1);
+        assert_eq!(t.stats().presented, 0);
+    }
+
+    #[test]
+    fn tabs_are_independent() {
+        let mut t = PresentationTracker::with_timeout(Duration::from_millis(100));
+        let a = tab();
+        let b = tab();
+        let start = Instant::now();
+        t.resolve(a, 1, false, start);
+        t.resolve(b, 2, true, start);
+        // Presenting one tab must not ack or expire the other.
+        assert_eq!(
+            t.presented(b),
+            Some(PresentationAction::Ack {
+                tab: b,
+                sequence: 2
+            })
+        );
+        assert_eq!(t.pending_sequence(a), Some(1));
+        assert_eq!(t.pending_sequence(b), None);
+        let actions = t.expire(start + Duration::from_millis(101));
+        assert_eq!(
+            actions,
+            vec![PresentationAction::Ack {
+                tab: a,
+                sequence: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn bounded_rect_queue_overflows_once() {
+        let mut q: Vec<u8> = Vec::new();
+        for i in 0..MAX_PENDING_RECTS {
+            assert!(!queue_rect_bounded(&mut q, i as u8, MAX_PENDING_RECTS));
+        }
+        assert_eq!(q.len(), MAX_PENDING_RECTS);
+        // The next rect clears the queue and asks for a resync.
+        assert!(queue_rect_bounded(&mut q, 99, MAX_PENDING_RECTS));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn duplicate_presentation_acks_once() {
+        let mut t = PresentationTracker::default();
+        let id = tab();
+        t.resolve(id, 9, false, Instant::now());
+        assert!(t.presented(id).is_some());
+        assert!(t.presented(id).is_none());
+        assert_eq!(t.stats().presented, 1);
     }
 
     #[test]

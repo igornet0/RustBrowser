@@ -1199,9 +1199,21 @@ pub fn run_content_process(
                                 }
                                 Some((_, Err(browser_ipc::IpcError::TooLarge(n)))) => {
                                     warn!(n, "skip oversized frame");
+                                    // The frame never reached the Browser: the
+                                    // damage baseline is now ahead of the
+                                    // texture, so force a full frame next time.
+                                    runtime.prev_frame = None;
                                 }
-                                Some((_, Err(_))) => running = false,
-                                None => {}
+                                Some((_, Err(_))) => {
+                                    runtime.prev_frame = None;
+                                    running = false;
+                                }
+                                None => {
+                                    // Over budget / ring busy: nothing was
+                                    // delivered. Never diff against a frame the
+                                    // Browser did not receive.
+                                    runtime.prev_frame = None;
+                                }
                             }
                         }
                     }
@@ -1398,11 +1410,18 @@ pub fn run_content_process(
                             }
                             Some((_, Err(browser_ipc::IpcError::TooLarge(n)))) => {
                                 warn!(n, "skip oversized dirty frame");
+                                // Nothing was delivered; resync the baseline.
+                                runtime.prev_frame = None;
                             }
                             Some((_, Err(_))) => {
+                                runtime.prev_frame = None;
                                 running = false;
                             }
-                            None => {}
+                            None => {
+                                // Skipped (ring busy / over budget): the
+                                // Browser never got this frame.
+                                runtime.prev_frame = None;
+                            }
                         }
                     } else if let Ok(mut d) = runtime.shared.dirty.lock() {
                         // Paint/readback failed: retry on the next loop.
