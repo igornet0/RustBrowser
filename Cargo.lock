@@ -965,6 +965,7 @@ dependencies = [
  "browser-ipc",
  "cookie 0.18.2",
  "euclid",
+ "gleam",
  "glow",
  "http 1.5.0",
  "image",

@@ -27,3 +27,8 @@ base64 = "0.22"
 serde_json = { workspace = true }
 raw-window-handle = { workspace = true }
 glow = { workspace = true }
+
+[dev-dependencies]
+# Research benchmark only: names the GL fence handle returned by the same
+# gleam loader the production readback uses.
+gleam = "0.15"
