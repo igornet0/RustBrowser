@@ -42,7 +42,10 @@ fn isolated_frames_arrive_via_shm() {
     assert!(exe.exists(), "build rust-browser first: {exe:?}");
 
     let id = format!("{}-{}", std::process::id(), Instant::now().elapsed().as_nanos());
+    #[cfg(unix)]
     let root = PathBuf::from("/tmp").join(format!("rb-shm-e2e-{id}"));
+    #[cfg(not(unix))]
+    let root = std::env::temp_dir().join(format!("rb-shm-e2e-{id}"));
     let mut session = RemoteContentSession::start_with_options_and_waker(
         root.join("content"),
         root.join("sock"),

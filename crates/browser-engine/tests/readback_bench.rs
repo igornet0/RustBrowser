@@ -228,3 +228,69 @@ fn readback_paths() {
         probe(w, h, label);
     }
 }
+
+/// Verify the production readback replacement matches Servo's
+/// `read_to_image` byte for byte: same RGBA order, same vertical orientation.
+/// Draws asymmetric horizontal bands (scissor + clear), so a missing or wrong
+/// flip would fail.
+#[test]
+#[ignore = "needs a GL context (run with --ignored --nocapture)"]
+fn readback_parity_with_read_to_image() {
+    let (w, h) = (64u32, 48u32);
+    let size = PhysicalSize::new(w, h);
+    let ctx = match SoftwareRenderingContext::new(size) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("cannot create context: {err:?}");
+            return;
+        }
+    };
+    ctx.make_current().expect("make_current");
+    ctx.prepare_for_rendering();
+    let gl = ctx.glow_gl_api();
+
+    unsafe {
+        gl.enable(glow::SCISSOR_TEST);
+        for band in 0..h as i32 {
+            let t = band as f32 / h as f32;
+            gl.scissor(0, band, w as i32, 1);
+            gl.clear_color(t, 1.0 - t, (t * 7.0) % 1.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        gl.disable(glow::SCISSOR_TEST);
+    }
+
+    let rect = DeviceIntRect::new(
+        euclid::Point2D::new(0, 0),
+        euclid::Point2D::new(w as i32, h as i32),
+    );
+    let reference = ctx.read_to_image(rect).expect("read_to_image").into_raw();
+
+    ctx.prepare_for_rendering();
+    let gleam = ctx.gleam_gl_api();
+    let stride = w as usize * 4;
+    let mut buf = vec![0u8; stride * h as usize];
+    gleam.read_pixels_into_buffer(
+        0,
+        0,
+        w as i32,
+        h as i32,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        &mut buf,
+    );
+    browser_engine::flip_rows_in_place(&mut buf, stride, h as usize);
+
+    assert_eq!(buf.len(), reference.len());
+    let first_diff = buf
+        .iter()
+        .zip(&reference)
+        .position(|(a, b)| a != b);
+    assert_eq!(
+        first_diff, None,
+        "readback differs from read_to_image at byte {first_diff:?}"
+    );
+    // Sanity: the image is not a single flat color, so the parity check has
+    // real orientation content.
+    assert!(reference.chunks(4).any(|p| p != &reference[0..4]));
+}

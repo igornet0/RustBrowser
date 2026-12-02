@@ -624,10 +624,18 @@ impl ApplicationHandler<WakerEvent> for App {
     }
 }
 
-/// Short AF_UNIX socket directory. Profile cache paths under
-/// `~/Library/Application Support/...` exceed macOS `sun_path` (~104 bytes).
+/// Short IPC endpoint directory. Profile cache paths under
+/// `~/Library/Application Support/...` exceed macOS `sun_path` (~104 bytes);
+/// Windows named pipes have no such limit and use the regular temp directory.
 fn short_ipc_socket_dir() -> PathBuf {
-    PathBuf::from("/tmp").join(format!("rb-ipc-{}", std::process::id()))
+    #[cfg(unix)]
+    {
+        PathBuf::from("/tmp").join(format!("rb-ipc-{}", std::process::id()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(format!("rb-ipc-{}", std::process::id()))
+    }
 }
 
 /// Path to the profile hosts file when it exists (Servo domain → IP overrides).

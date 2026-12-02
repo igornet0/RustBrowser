@@ -1,9 +1,10 @@
 //! Framed, versioned IPC between Browser Process and Content Process.
 //!
-//! Transport: Unix domain stream (macOS/Linux). Control messages are
-//! length-prefixed JSON; frames are length-prefixed binary (`RBFR` magic +
-//! fixed header + raw RGBA), so pixel data never goes through base64.
-//! Do not send Servo/`WebView`/`Rc` types — only serializable protocol messages.
+//! Transport: Unix domain stream on macOS/Linux, duplex named pipe on Windows.
+//! Both carry the same framing: control messages are length-prefixed JSON;
+//! frames are length-prefixed binary (`RBFR` magic + fixed header + raw RGBA),
+//! so pixel data never goes through base64. Do not send Servo/`WebView`/`Rc`
+//! types — only serializable protocol messages.
 
 pub mod metrics;
 mod presentation;
@@ -43,9 +44,11 @@ pub use protocol::{
 pub use session::{ContentWake, RemoteContentSession};
 pub use shm::{segment_name, FrameKind, FrameRing, PublishError, ReadFrame};
 pub use transport::{
-    connect_unix, listen_unix, IpcError, IpcReader, IpcWriter, FRAME_HEADER_LEN, FRAME_MAGIC,
-    RECT_HEADER_LEN, RECT_MAGIC,
+    connect, listen, IpcError, IpcListener, IpcReader, IpcStream, IpcWriter, FRAME_HEADER_LEN,
+    FRAME_MAGIC, RECT_HEADER_LEN, RECT_MAGIC,
 };
+#[cfg(unix)]
+pub use transport::{connect_unix, listen_unix};
 pub use validate::{
     checked_frame_bytes, clamp_frame_size, clamp_ipc_frame_size, pixels_for_slot,
     validate_browser_to_content, validate_content_to_browser, validate_cookies,

@@ -170,11 +170,71 @@ Known gaps with Homebrew GStreamer: H.264 is decodable via `gstlibav` but
 `canPlayType('video/mp4')` still returns `""` (the registry scanner only reports
 H.264 profiles it can prove), so feature detection on sites may skip MP4.
 
+## 8.1 Windows x86_64
+
+Supported target: **`x86_64-pc-windows-msvc`** (64-bit Windows 10/11).
+
+Prerequisites: Rust stable, Visual Studio 2022 C++ build tools, and a Windows SDK
+(`>= 10.0.19041.0`) — the same requirements as Servo itself. No extra IPC
+configuration is needed.
+
+```powershell
+cargo build -p browser-app
+cargo run -p browser-app
+```
+
+The first build compiles Servo/SpiderMonkey and takes a long time.
+
+### IPC transport
+
+Windows uses **named pipes** instead of Unix domain sockets; the protocol,
+framing and public API are identical.
+
+| Aspect | Behavior |
+|--------|----------|
+| Endpoint | `\\.\pipe\rb-<session-name>-<fnv1a-hash>` derived from the `PathBuf` already passed to `--content-process`; the path never exists on disk |
+| Mode | one duplex byte-mode instance per content process, `PIPE_REJECT_REMOTE_CLIENTS` |
+| I/O | overlapped `ReadFile`/`WriteFile`; idle read 250 ms, body read 30 s, write 5 s |
+| Disconnect | client exit closes the handle → reader sees EOF; server `DisconnectNamedPipe` + `CancelIoEx` unblocks the reader on shutdown |
+| Frames | pagefile-backed section `Local\rb-fr-<pid>-<serial>` via `CreateFileMappingW`; `RUST_BROWSER_FRAME_SHM=0` falls back to binary IPC frames |
+
+The Windows-specific transport lives in
+`crates/browser-ipc/src/transport/windows.rs`; `IpcStream`/`IpcListener` in
+`transport/mod.rs` select it at compile time, so `browser-engine`, `browser-app`
+and DataWeb remain transport-agnostic.
+
+### Cross-compiling from macOS/Linux (verification only)
+
+`cargo check` with a bare MSVC target cannot find Windows SDK headers on a
+non-Windows host. Use [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin),
+which downloads the MSVC CRT + Windows SDK and configures `clang-cl`/`lld-link`:
+
+```bash
+cargo install cargo-xwin
+rustup target add x86_64-pc-windows-msvc
+cargo xwin build -p browser-app --target x86_64-pc-windows-msvc
+```
+
+This produces `target/x86_64-pc-windows-msvc/debug/rust-browser.exe`.
+Embedding the application icon needs `llvm-rc` (Homebrew LLVM) or
+`x86_64-w64-mingw32-windres`. The resulting executable links the MSVC runtime
+dynamically; add `RUSTFLAGS="-C target-feature=+crt-static"` for a standalone
+binary.
+
+Windows-specific transport tests (run on a Windows host):
+
+```powershell
+cargo test -p browser-ipc --test named_pipe
+```
+
 ## 9. References
 
 - https://crates.io/crates/servo
 - https://doc.servo.org/servo/
 - https://book.servo.org/embedding/overview.html
 - https://book.servo.org/building/macos.html
+- https://book.servo.org/building/windows.html
 - https://github.com/servo/servo/blob/master/components/servo/examples/winit_minimal.rs
 - https://servo.org/blog/2026/04/13/servo-0.1.0-release/
+- https://github.com/rust-cross/cargo-xwin
+- https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipes

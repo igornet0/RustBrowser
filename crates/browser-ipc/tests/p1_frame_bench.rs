@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! P1.2 transport benchmark: binary IPC frames vs shared-memory ring.
 //!
 //! The app keeps a single frame in flight (ack-driven), so the number that

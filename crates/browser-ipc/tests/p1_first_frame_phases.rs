@@ -56,7 +56,10 @@ fn temp_dirs(tag: &str) -> (PathBuf, PathBuf) {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
+    #[cfg(unix)]
     let root = PathBuf::from("/tmp").join(format!("rb-first-frame-{id}"));
+    #[cfg(not(unix))]
+    let root = std::env::temp_dir().join(format!("rb-first-frame-{id}"));
     (root.join("content"), root.join("sock"))
 }
 

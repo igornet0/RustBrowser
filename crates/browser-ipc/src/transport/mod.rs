@@ -7,13 +7,18 @@ use crate::BrowserToContent;
 use crate::ContentToBrowser;
 use browser_core::TabId;
 use serde::{de::DeserializeOwned, Serialize};
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{error, info};
 use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+#[cfg(windows)]
+mod windows;
 
 /// Marks a binary frame body. JSON envelopes always start with `{` (0x7B), so
 /// both formats can share one length-prefixed stream without a type tag.
@@ -54,6 +59,158 @@ pub enum IpcError {
     Disconnected,
 }
 
+/// A connected byte stream, independent of the platform transport.
+///
+/// On Unix this wraps a `UnixStream`; on Windows it wraps a duplex named-pipe
+/// instance. Both implement `Read + Write` and the same framing rules, so the
+/// protocol layer never branches on the platform.
+pub enum IpcStream {
+    #[cfg(unix)]
+    Unix(UnixStream),
+    #[cfg(windows)]
+    Pipe(windows::PipeStream),
+}
+
+impl IpcStream {
+    pub fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.try_clone().map(Self::Unix),
+            #[cfg(windows)]
+            Self::Pipe(stream) => stream.try_clone().map(Self::Pipe),
+        }
+    }
+
+    /// Wake a reader blocked on this stream and make further reads fail.
+    pub fn shutdown_read(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.shutdown(std::net::Shutdown::Read),
+            #[cfg(windows)]
+            Self::Pipe(stream) => stream.shutdown_read(),
+        }
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_read_timeout(timeout),
+            #[cfg(windows)]
+            Self::Pipe(stream) => {
+                stream.set_read_timeout(timeout);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.set_write_timeout(timeout),
+            #[cfg(windows)]
+            Self::Pipe(stream) => {
+                stream.set_write_timeout(timeout);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Read for IpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buf),
+            #[cfg(windows)]
+            Self::Pipe(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for IpcStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buf),
+            #[cfg(windows)]
+            Self::Pipe(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+            #[cfg(windows)]
+            Self::Pipe(stream) => stream.flush(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<UnixStream> for IpcStream {
+    fn from(stream: UnixStream) -> Self {
+        Self::Unix(stream)
+    }
+}
+
+/// A listening endpoint. On Unix this is an `AF_UNIX` listener; on Windows it
+/// is the first instance of a named pipe (one client per session).
+pub enum IpcListener {
+    #[cfg(unix)]
+    Unix(UnixListener),
+    #[cfg(windows)]
+    Pipe(windows::PipeListener),
+}
+
+impl IpcListener {
+    /// Wait for the content process to connect. Consumes the listener: the
+    /// session owns exactly one content connection at a time.
+    pub fn accept(self) -> Result<IpcStream, IpcError> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept()?;
+                Ok(IpcStream::Unix(stream))
+            }
+            #[cfg(windows)]
+            Self::Pipe(listener) => Ok(IpcStream::Pipe(listener.accept()?)),
+        }
+    }
+}
+
+/// Bind the platform IPC endpoint for `path`.
+///
+/// On Unix `path` is the socket path. On Windows the path's file name and a
+/// stable hash become the pipe name (`\\.\pipe\...`), so callers keep passing
+/// the same `PathBuf` to the browser and to `--content-process`.
+pub fn listen(path: &Path) -> Result<IpcListener, IpcError> {
+    #[cfg(unix)]
+    {
+        Ok(IpcListener::Unix(listen_unix(path)?))
+    }
+    #[cfg(windows)]
+    {
+        info!(path = %path.display(), "ipc listen");
+        Ok(IpcListener::Pipe(windows::PipeListener::bind(path)?))
+    }
+}
+
+/// Connect to the endpoint created by [`listen`].
+pub fn connect(path: &Path) -> Result<IpcStream, IpcError> {
+    #[cfg(unix)]
+    {
+        Ok(IpcStream::Unix(connect_unix(path)?))
+    }
+    #[cfg(windows)]
+    {
+        let stream = windows::connect(path)?;
+        info!(path = %path.display(), "ipc connected");
+        Ok(IpcStream::Pipe(stream))
+    }
+}
+
+#[cfg(unix)]
 pub fn listen_unix(path: &Path) -> Result<UnixListener, IpcError> {
     // Darwin `sockaddr_un.sun_path` is 104 bytes (incl. NUL). Fail early with context.
     const MAX_UNIX_PATH: usize = 103;
@@ -76,6 +233,7 @@ pub fn listen_unix(path: &Path) -> Result<UnixListener, IpcError> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 pub fn connect_unix(path: &Path) -> Result<UnixStream, IpcError> {
     let stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -85,12 +243,12 @@ pub fn connect_unix(path: &Path) -> Result<UnixStream, IpcError> {
 }
 
 pub struct IpcWriter {
-    stream: UnixStream,
+    stream: IpcStream,
     pub generation: u64,
 }
 
 pub struct IpcReader {
-    stream: UnixStream,
+    stream: IpcStream,
     /// When set, inbound envelopes must match this generation.
     pub expected_generation: Option<u64>,
     /// Idle timeout applied while waiting for the next frame header.
@@ -98,9 +256,9 @@ pub struct IpcReader {
 }
 
 impl IpcWriter {
-    pub fn new(stream: UnixStream) -> Self {
+    pub fn new(stream: impl Into<IpcStream>) -> Self {
         Self {
-            stream,
+            stream: stream.into(),
             generation: 0,
         }
     }
@@ -237,9 +395,9 @@ impl IpcWriter {
 }
 
 impl IpcReader {
-    pub fn new(stream: UnixStream) -> Self {
+    pub fn new(stream: impl Into<IpcStream>) -> Self {
         Self {
-            stream,
+            stream: stream.into(),
             expected_generation: None,
             read_timeout: Some(Duration::from_millis(250)),
         }
@@ -251,6 +409,11 @@ impl IpcReader {
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         self.read_timeout = timeout;
         let _ = self.stream.set_read_timeout(timeout);
+    }
+
+    /// Set the write timeout on the underlying transport.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        let _ = self.stream.set_write_timeout(timeout);
     }
 
     pub fn recv<T: DeserializeOwned>(&mut self) -> Result<Envelope<T>, IpcError> {
@@ -462,7 +625,7 @@ impl IpcReader {
     }
 }
 
-fn read_exact_retry(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), IpcError> {
+fn read_exact_retry(stream: &mut IpcStream, buf: &mut [u8]) -> Result<(), IpcError> {
     match stream.read_exact(buf) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -484,11 +647,11 @@ mod tests {
     fn roundtrip_hello() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("sock");
-        let listener = listen_unix(&path).unwrap();
+        let listener = listen(&path).unwrap();
         let client = std::thread::spawn({
             let path = path.clone();
             move || {
-                let stream = connect_unix(&path).unwrap();
+                let stream = connect(&path).unwrap();
                 let mut w = IpcWriter::new(stream.try_clone().unwrap());
                 w.generation = 1;
                 let mut r = IpcReader::new(stream);
@@ -505,7 +668,7 @@ mod tests {
                 matches!(env.payload, ContentToBrowser::HelloAck { .. })
             }
         });
-        let (stream, _) = listener.accept().unwrap();
+        let stream = listener.accept().unwrap();
         let mut r = IpcReader::new(stream.try_clone().unwrap());
         r.expected_generation = Some(1);
         let mut w = IpcWriter::new(stream);
@@ -528,16 +691,16 @@ mod tests {
     fn rejects_oversized_length_prefix() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("big.sock");
-        let listener = listen_unix(&path).unwrap();
+        let listener = listen(&path).unwrap();
         let client = std::thread::spawn({
             let path = path.clone();
             move || {
-                let mut stream = connect_unix(&path).unwrap();
+                let mut stream = connect(&path).unwrap();
                 let len = ((MAX_MESSAGE_SIZE as u32) + 1).to_le_bytes();
                 stream.write_all(&len).unwrap();
             }
         });
-        let (stream, _) = listener.accept().unwrap();
+        let stream = listener.accept().unwrap();
         let mut r = IpcReader::new(stream);
         let err = r.recv::<BrowserToContent>().unwrap_err();
         assert!(matches!(err, IpcError::TooLarge(_)));
@@ -551,12 +714,12 @@ mod tests {
         env.version = PROTOCOL_VERSION + 99;
         let dir = tempdir().unwrap();
         let path = dir.path().join("ver.sock");
-        let listener = listen_unix(&path).unwrap();
+        let listener = listen(&path).unwrap();
         let client = std::thread::spawn({
             let path = path.clone();
             let env = env.clone();
             move || {
-                let mut stream = connect_unix(&path).unwrap();
+                let mut stream = connect(&path).unwrap();
                 let bytes = serde_json::to_vec(&env).unwrap();
                 let len = (bytes.len() as u32).to_le_bytes();
                 stream.write_all(&len).unwrap();
@@ -564,7 +727,7 @@ mod tests {
                 stream.flush().unwrap();
             }
         });
-        let (stream, _) = listener.accept().unwrap();
+        let stream = listener.accept().unwrap();
         let mut r = IpcReader::new(stream);
         let err = r.recv::<BrowserToContent>().unwrap_err();
         assert!(matches!(err, IpcError::VersionMismatch { .. }));
@@ -576,11 +739,11 @@ mod tests {
         use std::time::Instant;
         let dir = tempdir().unwrap();
         let path = dir.path().join("ipc.sock");
-        let listener = listen_unix(&path).unwrap();
+        let listener = listen(&path).unwrap();
         let client = std::thread::spawn({
             let path = path.clone();
             move || {
-                let stream = connect_unix(&path).unwrap();
+                let stream = connect(&path).unwrap();
                 let mut w = IpcWriter::new(stream.try_clone().unwrap());
                 w.generation = 1;
                 let mut r = IpcReader::new(stream);
@@ -597,7 +760,7 @@ mod tests {
                 samples
             }
         });
-        let (stream, _) = listener.accept().unwrap();
+        let stream = listener.accept().unwrap();
         let mut r = IpcReader::new(stream.try_clone().unwrap());
         r.expected_generation = Some(1);
         let mut w = IpcWriter::new(stream);
@@ -661,13 +824,13 @@ mod tests {
 
             let dir = tempdir().unwrap();
             let path = dir.path().join(format!("f{w}x{h}.sock"));
-            let listener = listen_unix(&path).unwrap();
+            let listener = listen(&path).unwrap();
             let n = 5u32;
             let client = std::thread::spawn({
                 let path = path.clone();
                 let frame = frame.clone();
                 move || {
-                    let stream = connect_unix(&path).unwrap();
+                    let stream = connect(&path).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
                     stream.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
                     let mut wri = IpcWriter::new(stream.try_clone().unwrap());
@@ -695,7 +858,7 @@ mod tests {
                     (t_all.elapsed(), latencies, pixels)
                 }
             });
-            let (stream, _) = listener.accept().unwrap();
+            let stream = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
             stream.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
             let mut r = IpcReader::new(stream.try_clone().unwrap());
@@ -744,13 +907,13 @@ mod tests {
             };
             let dir = tempdir().unwrap();
             let path = dir.path().join(format!("bin{w}x{h}.sock"));
-            let listener = listen_unix(&path).unwrap();
+            let listener = listen(&path).unwrap();
             let n = 5u64;
             let client = std::thread::spawn({
                 let path = path.clone();
                 let frame = frame.clone();
                 move || {
-                    let stream = connect_unix(&path).unwrap();
+                    let stream = connect(&path).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(60)))
                         .unwrap();
@@ -773,7 +936,7 @@ mod tests {
                     (t_all.elapsed(), latencies)
                 }
             });
-            let (stream, _) = listener.accept().unwrap();
+            let stream = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
@@ -825,7 +988,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let path = dir.path().join("rect.sock");
-        let listener = listen_unix(&path).unwrap();
+        let listener = listen(&path).unwrap();
         let tab = TabId::new();
         let (x, y, w, h) = (17u32, 23u32, 64u32, 32u32);
         let pixels: Vec<u8> = (0..(w * h * 4) as usize).map(|i| (i % 251) as u8).collect();
@@ -834,14 +997,14 @@ mod tests {
             let path = path.clone();
             let pixels = pixels.clone();
             move || {
-                let stream = connect_unix(&path).unwrap();
+                let stream = connect(&path).unwrap();
                 let mut wri = IpcWriter::new(stream);
                 wri.generation = 1;
                 wri.send_frame_rect(7, 1, 42, tab, x, y, w, h, &pixels)
                     .unwrap();
             }
         });
-        let (stream, _) = listener.accept().unwrap();
+        let stream = listener.accept().unwrap();
         let mut r = IpcReader::new(stream);
         r.expected_generation = Some(1);
         let env = r.recv_content_to_browser().unwrap();

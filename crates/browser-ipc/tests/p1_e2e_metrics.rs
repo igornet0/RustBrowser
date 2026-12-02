@@ -60,7 +60,10 @@ fn temp_dirs() -> (PathBuf, PathBuf) {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
+    #[cfg(unix)]
     let root = PathBuf::from("/tmp").join(format!("rb-e2e-metrics-{id}"));
+    #[cfg(not(unix))]
+    let root = std::env::temp_dir().join(format!("rb-e2e-metrics-{id}"));
     (root.join("content"), root.join("sock"))
 }
 

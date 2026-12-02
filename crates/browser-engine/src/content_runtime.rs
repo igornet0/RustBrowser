@@ -9,7 +9,7 @@ use crate::ipc_keymap::{self, parse_ipc_key};
 use base64::Engine as _;
 use browser_core::{is_private_network_url, BrowserError, BrowserResult, TabId};
 use browser_ipc::{
-    clamp_frame_size, connect_unix, elapsed_us, pixels_for_slot, unix_now_us,
+    clamp_frame_size, connect, elapsed_us, pixels_for_slot, unix_now_us,
     validate_browser_to_content, BrowserToContent, ContentToBrowser, CookieInfo, Envelope,
     FrameBuffer, FrameKind, FrameRing, FrameTimings, InputEventMsg, IpcReader, IpcWriter,
     NetworkRequestMsg, NetworkRouteMsg, PublishError, FRAME_HEADER_LEN, MAX_IPC_FRAME_PIXELS,
@@ -306,6 +306,12 @@ struct ContentRuntime {
     full_frames: u64,
     /// P1.2 frame transport. `None` = binary IPC frames (v8 path).
     frame_ring: Option<FrameRing>,
+    /// Reused CPU buffer for the GL→CPU readback (P1.5.1). `read_to_image`
+    /// allocates, clones the whole frame, then flips it row by row; reading
+    /// into this buffer and flipping in place removes both copies. The buffer
+    /// is handed to `FrameBuffer` and reclaimed after the frame is sent, so a
+    /// steady stream allocates once instead of once per frame.
+    readback_buf: Vec<u8>,
 }
 
 impl ContentRuntime {
@@ -422,6 +428,7 @@ impl ContentRuntime {
             rect_frames: 0,
             full_frames: 0,
             frame_ring,
+            readback_buf: Vec::new(),
         })
     }
 
@@ -704,28 +711,81 @@ impl ContentRuntime {
     /// phase timings (paint + GPU→CPU readback), which are the dominant render
     /// costs in the isolated software path.
     fn capture_frame(&mut self, tab_id: TabId) -> Option<(FrameBuffer, FrameTimings)> {
-        let wv = self.views.get(&tab_id)?;
         let mut timings = FrameTimings {
             captured_unix_us: unix_now_us(),
             ..Default::default()
         };
         let paint_started = Instant::now();
-        wv.paint();
+        self.views.get(&tab_id)?.paint();
         timings.paint_us = elapsed_us(paint_started);
-        let w = self.page_size.width as i32;
-        let h = self.page_size.height as i32;
-        let rect = euclid::Box2D::new(euclid::Point2D::new(0, 0), euclid::Point2D::new(w, h));
+        let w = self.page_size.width;
+        let h = self.page_size.height;
         let started = Instant::now();
-        let img = self.context.read_to_image(rect)?;
+        self.read_framebuffer(w, h)?;
         timings.readback_us = elapsed_us(started);
         Some((
             FrameBuffer {
-                width: img.width(),
-                height: img.height(),
-                rgba: img.into_raw(),
+                width: w,
+                height: h,
+                rgba: std::mem::take(&mut self.readback_buf),
             },
             timings,
         ))
+    }
+
+    /// Read the Servo framebuffer into the reused CPU buffer and flip it to
+    /// top-down in place.
+    ///
+    /// This is the P1.5.1 replacement for `RenderingContext::read_to_image`,
+    /// which allocates a fresh `Vec`, clones the whole frame, and flips into
+    /// the original. `prepare_for_rendering` binds Servo's framebuffer; the
+    /// read then goes straight into `readback_buf`, and the flip swaps rows
+    /// pairwise without a second allocation.
+    fn read_framebuffer(&mut self, width: u32, height: u32) -> Option<()> {
+        let w = width as usize;
+        let h = height as usize;
+        let stride = w.checked_mul(4)?;
+        let needed = stride.checked_mul(h)?;
+        if needed == 0 {
+            return None;
+        }
+        if self.readback_buf.len() < needed {
+            self.readback_buf.resize(needed, 0);
+        } else {
+            self.readback_buf.truncate(needed);
+        }
+
+        self.context.prepare_for_rendering();
+        let gl = self.context.gleam_gl_api();
+        // Mirrors Servo's OSMesa workaround: never leave a stale VAO bound.
+        gl.bind_vertex_array(0);
+        gl.read_pixels_into_buffer(
+            0,
+            0,
+            w as i32,
+            h as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            &mut self.readback_buf[..needed],
+        );
+        let gl_error = gl.get_error();
+        if gl_error != glow::NO_ERROR {
+            warn!(gl_error = format!("0x{gl_error:x}"), "GL error after read_pixels");
+        }
+
+        flip_rows_in_place(&mut self.readback_buf, stride, h);
+        Some(())
+    }
+
+    /// Return a sent full-frame buffer to the readback pool. Rect updates keep
+    /// their small buffer; the full frame they diff against lives in
+    /// `prev_frame`.
+    fn reclaim_frame(&mut self, update: FrameUpdate) {
+        if let FrameUpdate::Full(frame) = update {
+            if frame.rgba.capacity() >= self.readback_buf.capacity() {
+                self.readback_buf = frame.rgba;
+            }
+        }
     }
 
     /// Damage-track the freshly captured frame against the previous one and
@@ -803,10 +863,10 @@ impl ContentRuntime {
         seq: u64,
         generation: u64,
         tab_id: TabId,
-        update: FrameUpdate,
+        update: &FrameUpdate,
         timings: &mut FrameTimings,
     ) -> Option<(usize, Result<(), browser_ipc::IpcError>)> {
-        let (kind, x, y, width, height, bytes, rect) = match &update {
+        let (kind, x, y, width, height, bytes, rect) = match update {
             FrameUpdate::Full(frame) => (
                 FrameKind::Full,
                 0,
@@ -826,7 +886,7 @@ impl ContentRuntime {
         };
 
         if let Some(ring) = self.frame_ring.as_ref() {
-            let pixels = match &update {
+            let pixels = match update {
                 FrameUpdate::Full(frame) => frame.rgba.as_slice(),
                 FrameUpdate::Rect { rgba, .. } => rgba.as_slice(),
             };
@@ -890,14 +950,24 @@ impl ContentRuntime {
         }
         let notify_started = Instant::now();
         let result = match update {
-            FrameUpdate::Full(frame) => writer.send_frame(rid, generation, seq, tab_id, &frame),
+            FrameUpdate::Full(frame) => writer.send_frame(rid, generation, seq, tab_id, frame),
             FrameUpdate::Rect {
                 x,
                 y,
                 width,
                 height,
                 rgba,
-            } => writer.send_frame_rect(rid, generation, seq, tab_id, x, y, width, height, &rgba),
+            } => writer.send_frame_rect(
+                rid,
+                generation,
+                seq,
+                tab_id,
+                *x,
+                *y,
+                *width,
+                *height,
+                rgba,
+            ),
         };
         timings.notify_us = elapsed_us(notify_started);
         Some((bytes, result))
@@ -997,7 +1067,7 @@ pub fn run_content_process(
     // Browser listens; we connect as client after a short wait for the socket.
     let mut stream = None;
     for _ in 0..100 {
-        match connect_unix(socket) {
+        match connect(socket) {
             Ok(s) => {
                 stream = Some(s);
                 break;
@@ -1179,7 +1249,7 @@ pub fn run_content_process(
                                 seq,
                                 generation,
                                 tab_id,
-                                update,
+                                &update,
                                 &mut timings,
                             ) {
                                 Some((sent_bytes, Ok(()))) => {
@@ -1215,6 +1285,7 @@ pub fn run_content_process(
                                     runtime.prev_frame = None;
                                 }
                             }
+                            runtime.reclaim_frame(update);
                         }
                     }
                     BrowserToContent::FrameAck { tab_id, sequence } => {
@@ -1382,7 +1453,7 @@ pub fn run_content_process(
                             seq,
                             generation,
                             tab_id,
-                            update,
+                            &update,
                             &mut timings,
                         );
                         match result {
@@ -1423,6 +1494,7 @@ pub fn run_content_process(
                                 runtime.prev_frame = None;
                             }
                         }
+                        runtime.reclaim_frame(update);
                     } else if let Ok(mut d) = runtime.shared.dirty.lock() {
                         // Paint/readback failed: retry on the next loop.
                         *d = true;
@@ -1436,6 +1508,22 @@ pub fn run_content_process(
 
     info!("content process shutdown");
     Ok(())
+}
+
+/// Flip a row-major RGBA image vertically in place. GL reads rows bottom-up;
+/// every consumer of the frame (SHM ring, egui texture, screenshots) expects
+/// top-down. Swapping row pairs touches half the bytes and needs no second
+/// allocation.
+pub fn flip_rows_in_place(buf: &mut [u8], stride: usize, height: usize) {
+    if stride == 0 || height < 2 {
+        return;
+    }
+    for y in 0..height / 2 {
+        let top = y * stride;
+        let bottom = (height - 1 - y) * stride;
+        let (head, tail) = buf.split_at_mut(bottom);
+        head[top..top + stride].swap_with_slice(&mut tail[..stride]);
+    }
 }
 
 /// `JSValue` → JSON. DOM objects have no JSON form: they become `{"$type", "id"}`.
@@ -1539,6 +1627,30 @@ fn encode_png_base64(img: &servo::RgbaImage) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_rows_is_a_true_vertical_mirror() {
+        // 3 rows x 2 px, one distinct value per row.
+        let mut buf: Vec<u8> = (0..3).flat_map(|row| [row as u8; 8]).collect();
+        flip_rows_in_place(&mut buf, 8, 3);
+        let rows: Vec<u8> = buf.chunks(8).map(|r| r[0]).collect();
+        assert_eq!(rows, vec![2, 1, 0]);
+
+        // An even height swaps every pair and is idempotent.
+        let mut even: Vec<u8> = (0..4).flat_map(|row| [row as u8; 4]).collect();
+        flip_rows_in_place(&mut even, 4, 4);
+        assert_eq!(even.chunks(4).map(|r| r[0]).collect::<Vec<_>>(), vec![3, 2, 1, 0]);
+        flip_rows_in_place(&mut even, 4, 4);
+        assert_eq!(even.chunks(4).map(|r| r[0]).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+
+        // Degenerate sizes are no-ops.
+        let mut one = vec![7u8; 4];
+        flip_rows_in_place(&mut one, 4, 1);
+        assert_eq!(one, vec![7u8; 4]);
+        let mut empty: Vec<u8> = Vec::new();
+        flip_rows_in_place(&mut empty, 0, 0);
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn frame_interval_defaults_and_clamps() {

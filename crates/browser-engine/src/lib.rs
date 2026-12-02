@@ -13,6 +13,8 @@ mod traits;
 mod ui_surface;
 
 pub use content_runtime::{run_content_process, ContentOptions};
+#[doc(hidden)]
+pub use content_runtime::flip_rows_in_place;
 pub use events::{EngineEvent, EngineViewId};
 pub use identity::{build_preferences, desktop_user_agent};
 pub use ipc_keymap::encode_ipc_key;

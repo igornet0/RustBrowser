@@ -4,18 +4,17 @@
 
 use crate::shm::{segment_name, FrameRing, DEFAULT_SLOTS};
 use crate::{
-    content_msg_tab, listen_unix, unix_now_us, validate_content_to_browser, BrowserToContent,
+    content_msg_tab, listen, unix_now_us, validate_content_to_browser, BrowserToContent,
     ContentToBrowser, Envelope, FrameBuffer, FrameMetrics, FrameTimings, InboundOrder,
-    InputEventMsg, IpcError, IpcReader, IpcWriter, PresentationAction, PresentationStats,
-    PresentationTracker, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS, PROTOCOL_VERSION,
+    InputEventMsg, IpcError, IpcListener, IpcReader, IpcStream, IpcWriter, PresentationAction,
+    PresentationStats, PresentationTracker, MAX_FRAME_PIXELS, MAX_IPC_FRAME_PIXELS,
+    PROTOCOL_VERSION,
 };
 use browser_core::{
     BrowserError, BrowserResult, ContentProcessId, ContentProcessManager, ContentProcessState,
     RestartDecision, TabId,
 };
 use std::collections::HashMap;
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -33,14 +32,14 @@ type ReaderMessage = Result<Envelope<ContentToBrowser>, IpcError>;
 struct ReaderThread {
     stop: Arc<AtomicBool>,
     /// Cloned stream used only to unblock the reader on shutdown.
-    kick: UnixStream,
+    kick: IpcStream,
     join: Option<JoinHandle<()>>,
 }
 
 impl ReaderThread {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.kick.shutdown(Shutdown::Read);
+        let _ = self.kick.shutdown_read();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -181,7 +180,7 @@ impl RemoteContentSession {
         manager.extra_args = extra_args;
         let process_id = ContentProcessId::new();
         let path = manager.socket_for(process_id);
-        let listener = listen_unix(&path).map_err(|e| BrowserError::Other(e.to_string()))?;
+        let listener = listen(&path).map_err(|e| BrowserError::Other(e.to_string()))?;
         // P1.2: frames travel through a POSIX shared-memory ring when enabled.
         // The segment is created before the spawn so Content can attach by name
         // at startup; on any failure we silently keep the v8 binary path.
@@ -223,11 +222,8 @@ impl RemoteContentSession {
         Ok(session)
     }
 
-    fn accept_hello(&mut self, listener: std::os::unix::net::UnixListener) -> BrowserResult<()> {
-        listener
-            .set_nonblocking(false)
-            .map_err(|e| BrowserError::Other(e.to_string()))?;
-        let (stream, _) = listener
+    fn accept_hello(&mut self, listener: IpcListener) -> BrowserResult<()> {
+        let stream = listener
             .accept()
             .map_err(|e| BrowserError::Other(format!("accept content: {e}")))?;
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -310,7 +306,7 @@ impl RemoteContentSession {
 
     /// Move the blocking socket reader onto its own thread. The UI thread only
     /// drains a channel, so a 12 MiB frame never stalls egui/winit.
-    fn start_reader(&mut self, mut reader: IpcReader, kick: UnixStream) -> BrowserResult<()> {
+    fn start_reader(&mut self, mut reader: IpcReader, kick: IpcStream) -> BrowserResult<()> {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<ReaderMessage>();
         let thread_stop = stop.clone();
@@ -1047,7 +1043,7 @@ impl RemoteContentSession {
             warn!(old_pid = pid, "discarding stale content pid after restart");
         }
         let path = self.manager.socket_for(new_id);
-        let listener = listen_unix(&path).map_err(|e| BrowserError::Other(e.to_string()))?;
+        let listener = listen(&path).map_err(|e| BrowserError::Other(e.to_string()))?;
         self.manager.spawn_with_id(new_id)?;
         self.process_id = new_id;
         self.generation = self.manager.generation_of(new_id).unwrap_or(1);

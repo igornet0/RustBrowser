@@ -1,11 +1,17 @@
 //! Shared-memory frame ring (P1.2).
 //!
 //! Frames are the only high-volume traffic between Content and Browser, so
-//! instead of copying megabytes through the socket they are written into a
-//! small ring of fixed-size slots in a POSIX shared-memory segment. The socket
-//! then only carries a ~100 byte [`crate::ContentToBrowser::FrameReady`]
+//! instead of copying megabytes through the IPC stream they are written into a
+//! small ring of fixed-size slots in a shared-memory segment. The stream then
+//! only carries a ~100 byte [`crate::ContentToBrowser::FrameReady`]
 //! notification, which keeps ordering, validation and acknowledgement on the
 //! existing v8 protocol.
+//!
+//! Backing store: POSIX `shm_open` on macOS/Linux, a pagefile-backed
+//! `CreateFileMappingW` section on Windows (`Local\...`, i.e. scoped to the
+//! current logon session). Only the mapping code differs; the ring layout and
+//! atomics are identical, so the header written by either platform validates
+//! on the other side of the same platform.
 //!
 //! # Layout
 //!
@@ -40,7 +46,6 @@
 //! process) and rewinds `write_counter` to `read_counter`, so counters never
 //! collide across generations.
 
-use std::ffi::CString;
 use std::io;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -160,8 +165,8 @@ pub struct FrameRing {
     len: usize,
     slots: usize,
     cap: usize,
-    /// `Some` for the owner (Browser) only.
-    name: Option<CString>,
+    /// Platform mapping handle/name. `Some` until the mapping is released.
+    owner: Option<platform::Owner>,
 }
 
 // The mapping is shared memory with explicit atomic handshakes; the handle is
@@ -173,21 +178,6 @@ unsafe impl Sync for FrameRing {}
 impl FrameRing {
     /// Create a new segment and initialise its header.
     pub fn create(name: &str, slots: usize, slot_capacity: usize) -> io::Result<Self> {
-        let cname = CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shm name has NUL"))?;
-        if !name.starts_with('/') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "POSIX shm name must start with '/'",
-            ));
-        }
-        // Darwin: PSHMNAMLEN is 31 bytes including the NUL.
-        if name.len() > 30 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "shm name too long for Darwin",
-            ));
-        }
         let slots = slots.clamp(2, MAX_SLOTS);
         if slot_capacity == 0 || slot_capacity > MAX_FRAME_BYTES {
             return Err(io::Error::new(
@@ -196,148 +186,58 @@ impl FrameRing {
             ));
         }
         let total = SHM_HEADER_LEN + slots * slot_capacity;
-
-        // SAFETY: plain libc calls with owned, NUL-terminated name.
-        let mut fd = unsafe {
-            libc::shm_open(
-                cname.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600,
-            )
+        let (base, owner) = platform::create(name, total)?;
+        let ring = Self {
+            base,
+            len: total,
+            slots,
+            cap: slot_capacity,
+            owner: Some(owner),
         };
-        if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
-            // Stale segment from a crashed browser with a recycled pid.
-            unsafe {
-                libc::shm_unlink(cname.as_ptr());
-            }
-            fd = unsafe {
-                libc::shm_open(
-                    cname.as_ptr(),
-                    libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                    0o600,
-                )
-            };
-        }
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let result = (|| -> io::Result<Self> {
-            if unsafe { libc::ftruncate(fd, total as libc::off_t) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let base = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    total,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                )
-            };
-            if base == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            let ring = Self {
-                base: base as *mut u8,
-                len: total,
-                slots,
-                cap: slot_capacity,
-                name: Some(cname.clone()),
-            };
-            ring.write_u32(OFF_MAGIC, SHM_MAGIC);
-            ring.write_u32(OFF_VERSION, SHM_VERSION);
-            ring.write_u32(OFF_SLOTS, slots as u32);
-            ring.write_u32(OFF_CAP, slot_capacity as u32);
-            ring.write_u32(OFF_HEADER_LEN, SHM_HEADER_LEN as u32);
-            ring.write_u32(OFF_META_LEN, SLOT_META_LEN as u32);
-            ring.write_u64(OFF_DATA_OFF, SHM_HEADER_LEN as u64);
-            ring.write_u64(OFF_TOTAL, total as u64);
-            ring.write_u32(OFF_WRITER_PID, std::process::id());
-            ring.write_u32(OFF_FLAGS, 0);
-            ring.atomic_u64(OFF_WRITE_COUNTER).store(0, Ordering::Release);
-            ring.atomic_u64(OFF_READ_COUNTER).store(0, Ordering::Release);
-            // Zero the slot table so stale counters never match.
-            unsafe {
-                std::ptr::write_bytes(
-                    ring.base.add(OFF_SLOT_TABLE),
-                    0,
-                    slots * SLOT_META_LEN,
-                );
-            }
-            fence(Ordering::SeqCst);
-            Ok(ring)
-        })();
+        ring.write_u32(OFF_MAGIC, SHM_MAGIC);
+        ring.write_u32(OFF_VERSION, SHM_VERSION);
+        ring.write_u32(OFF_SLOTS, slots as u32);
+        ring.write_u32(OFF_CAP, slot_capacity as u32);
+        ring.write_u32(OFF_HEADER_LEN, SHM_HEADER_LEN as u32);
+        ring.write_u32(OFF_META_LEN, SLOT_META_LEN as u32);
+        ring.write_u64(OFF_DATA_OFF, SHM_HEADER_LEN as u64);
+        ring.write_u64(OFF_TOTAL, total as u64);
+        ring.write_u32(OFF_WRITER_PID, std::process::id());
+        ring.write_u32(OFF_FLAGS, 0);
+        ring.atomic_u64(OFF_WRITE_COUNTER).store(0, Ordering::Release);
+        ring.atomic_u64(OFF_READ_COUNTER).store(0, Ordering::Release);
+        // Zero the slot table so stale counters never match.
         unsafe {
-            libc::close(fd);
+            std::ptr::write_bytes(ring.base.add(OFF_SLOT_TABLE), 0, slots * SLOT_META_LEN);
         }
-        if result.is_err() {
-            unsafe {
-                libc::shm_unlink(cname.as_ptr());
-            }
-        }
-        result
+        fence(Ordering::SeqCst);
+        Ok(ring)
     }
 
     /// Attach to a segment created by [`FrameRing::create`].
     pub fn open(name: &str) -> io::Result<Self> {
-        let cname = CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shm name has NUL"))?;
-        let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0o600) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        let (base, len, owner) = platform::open(name)?;
+        let mut ring = Self {
+            base,
+            len,
+            slots: 0,
+            cap: 0,
+            owner: Some(owner),
+        };
+        ring.validate_header()?;
+        ring.slots = ring.read_u32(OFF_SLOTS) as usize;
+        ring.cap = ring.read_u32(OFF_CAP) as usize;
+        // A restarted Content process reuses the segment: continue the
+        // counter sequence where the reader left off so no live slot is
+        // mistaken for a fresh one.
+        let read = ring.atomic_u64(OFF_READ_COUNTER).load(Ordering::Acquire);
+        let write = ring.atomic_u64(OFF_WRITE_COUNTER).load(Ordering::Acquire);
+        if write > read {
+            ring.atomic_u64(OFF_WRITE_COUNTER).store(read, Ordering::Release);
         }
-        let result = (|| -> io::Result<Self> {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut st) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let len = st.st_size as usize;
-            if len < SHM_HEADER_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "shm segment smaller than header",
-                ));
-            }
-            let base = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                )
-            };
-            if base == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            let mut ring = Self {
-                base: base as *mut u8,
-                len,
-                slots: 0,
-                cap: 0,
-                name: None,
-            };
-            ring.validate_header()?;
-            ring.slots = ring.read_u32(OFF_SLOTS) as usize;
-            ring.cap = ring.read_u32(OFF_CAP) as usize;
-            // A restarted Content process reuses the segment: continue the
-            // counter sequence where the reader left off so no live slot is
-            // mistaken for a fresh one.
-            let read = ring.atomic_u64(OFF_READ_COUNTER).load(Ordering::Acquire);
-            let write = ring.atomic_u64(OFF_WRITE_COUNTER).load(Ordering::Acquire);
-            if write > read {
-                ring.atomic_u64(OFF_WRITE_COUNTER).store(read, Ordering::Release);
-            }
-            ring.atomic_u32(OFF_WRITER_PID)
-                .store(std::process::id(), Ordering::Relaxed);
-            Ok(ring)
-        })();
-        unsafe {
-            libc::close(fd);
-        }
-        result
+        ring.atomic_u32(OFF_WRITER_PID)
+            .store(std::process::id(), Ordering::Relaxed);
+        Ok(ring)
     }
 
     fn validate_header(&self) -> io::Result<()> {
@@ -563,15 +463,12 @@ impl FrameRing {
 impl Drop for FrameRing {
     fn drop(&mut self) {
         if !self.base.is_null() {
-            unsafe {
-                libc::munmap(self.base as *mut libc::c_void, self.len);
+            if let Some(owner) = self.owner.take() {
+                unsafe {
+                    platform::release(self.base, self.len, owner);
+                }
             }
             self.base = std::ptr::null_mut();
-        }
-        if let Some(name) = self.name.take() {
-            unsafe {
-                libc::shm_unlink(name.as_ptr());
-            }
         }
     }
 }
@@ -591,5 +488,244 @@ impl std::fmt::Debug for FrameRing {
 
 /// Segment name for a content session. Kept under Darwin's 31-byte limit.
 pub fn segment_name(browser_pid: u32, serial: u64) -> String {
-    format!("/rb-fr-{browser_pid}-{serial}")
+    #[cfg(unix)]
+    {
+        format!("/rb-fr-{browser_pid}-{serial}")
+    }
+    #[cfg(windows)]
+    {
+        // `Local\` scopes the section to the current logon session.
+        format!("Local\\rb-fr-{browser_pid}-{serial}")
+    }
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::ffi::CString;
+    use std::io;
+
+    /// Creator owns the name (unlinked on drop); attachers only own the mapping.
+    pub struct Owner {
+        name: Option<CString>,
+    }
+
+    pub fn create(name: &str, total: usize) -> io::Result<(*mut u8, Owner)> {
+        let cname = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shm name has NUL"))?;
+        if !name.starts_with('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "POSIX shm name must start with '/'",
+            ));
+        }
+        // Darwin: PSHMNAMLEN is 31 bytes including the NUL.
+        if name.len() > 30 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shm name too long for Darwin",
+            ));
+        }
+
+        // SAFETY: plain libc calls with owned, NUL-terminated name.
+        let mut fd = unsafe {
+            libc::shm_open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
+            // Stale segment from a crashed browser with a recycled pid.
+            unsafe {
+                libc::shm_unlink(cname.as_ptr());
+            }
+            fd = unsafe {
+                libc::shm_open(
+                    cname.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                    0o600,
+                )
+            };
+        }
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| -> io::Result<*mut u8> {
+            if unsafe { libc::ftruncate(fd, total as libc::off_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(base as *mut u8)
+        })();
+        unsafe {
+            libc::close(fd);
+        }
+        match result {
+            Ok(base) => Ok((base, Owner { name: Some(cname) })),
+            Err(err) => {
+                unsafe {
+                    libc::shm_unlink(cname.as_ptr());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn open(name: &str) -> io::Result<(*mut u8, usize, Owner)> {
+        let cname = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shm name has NUL"))?;
+        let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0o600) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| -> io::Result<(*mut u8, usize)> {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let len = st.st_size as usize;
+            if len < super::SHM_HEADER_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "shm segment smaller than header",
+                ));
+            }
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((base as *mut u8, len))
+        })();
+        unsafe {
+            libc::close(fd);
+        }
+        result.map(|(base, len)| (base, len, Owner { name: None }))
+    }
+
+    /// # Safety
+    /// `base` must be a mapping returned by [`create`] or [`open`] and must not
+    /// be used after this call.
+    pub unsafe fn release(base: *mut u8, len: usize, owner: Owner) {
+        libc::munmap(base as *mut libc::c_void, len);
+        if let Some(name) = owner.name {
+            libc::shm_unlink(name.as_ptr());
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::io;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+        MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+    };
+
+    /// Owner of a pagefile-backed section handle.
+    pub struct Owner {
+        mapping: HANDLE,
+    }
+
+    fn wide(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn create(name: &str, total: usize) -> io::Result<(*mut u8, Owner)> {
+        let name = wide(name);
+        unsafe {
+            SetLastError(0);
+        }
+        let mapping = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                ptr::null(),
+                PAGE_READWRITE,
+                (total >> 32) as u32,
+                total as u32,
+                name.as_ptr(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(mapping);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shared memory name already in use",
+            ));
+        }
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, total) };
+        if view.Value.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(mapping);
+            }
+            return Err(err);
+        }
+        Ok((
+            view.Value as *mut u8,
+            Owner { mapping },
+        ))
+    }
+
+    pub fn open(name: &str) -> io::Result<(*mut u8, usize, Owner)> {
+        let name = wide(name);
+        let mapping = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.as_ptr()) };
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // Map the whole section (size 0), then read the declared layout from
+        // the header written by the creator.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0) };
+        if view.Value.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(mapping);
+            }
+            return Err(err);
+        }
+        let base = view.Value as *mut u8;
+        let total = unsafe { std::ptr::read_unaligned(base.add(super::OFF_TOTAL) as *const u64) }
+            as usize;
+        Ok((base, total, Owner { mapping }))
+    }
+
+    /// # Safety
+    /// `base` must be a mapping returned by [`create`] or [`open`] and must not
+    /// be used after this call.
+    pub unsafe fn release(base: *mut u8, _len: usize, owner: Owner) {
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: base as *mut core::ffi::c_void,
+        });
+        CloseHandle(owner.mapping);
+    }
 }

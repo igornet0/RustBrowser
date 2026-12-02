@@ -7,8 +7,7 @@ use browser_core::{
     RestartDecision,
 };
 use browser_ipc::{
-    listen_unix, BrowserToContent, ContentToBrowser, Envelope, IpcReader, IpcWriter,
-    PROTOCOL_VERSION,
+    listen, BrowserToContent, ContentToBrowser, Envelope, IpcReader, IpcWriter, PROTOCOL_VERSION,
 };
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -16,9 +15,13 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 fn temp_dirs() -> (PathBuf, PathBuf) {
-    // Keep paths short: macOS sun_path is ~104 bytes.
+    // Keep paths short on Unix: macOS sun_path is ~104 bytes. Windows named
+    // pipes have no such limit, so use the platform temp directory there.
     let id = &Uuid::new_v4().to_string()[..8];
+    #[cfg(unix)]
     let root = PathBuf::from("/tmp").join(format!("rb{id}"));
+    #[cfg(not(unix))]
+    let root = std::env::temp_dir().join(format!("rb{id}"));
     let content = root.join("c");
     let sock = root.join("s");
     std::fs::create_dir_all(&content).unwrap();
@@ -93,6 +96,7 @@ fn isolation_env_flag() {
 /// Content is spawned with `env_clear`, so the frame-pacing knob must be
 /// forwarded explicitly. A probe script stands in for the content binary.
 #[test]
+#[cfg(unix)]
 fn frame_interval_env_is_forwarded_to_content() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -130,11 +134,11 @@ fn kill_content_process_browser_detects() {
     let mut mgr = ContentProcessManager::new(content, sock_dir, exe).unwrap();
     let id = ContentProcessId::new();
     let path = mgr.socket_for(id);
-    let listener = listen_unix(&path).unwrap();
+    let listener = listen(&path).unwrap();
     mgr.spawn_with_id(id).unwrap();
     let generation = mgr.generation_of(id).unwrap_or(1);
 
-    let (stream, _) = listener.accept().unwrap();
+    let stream = listener.accept().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
@@ -183,6 +187,15 @@ fn kill_content_process_browser_detects() {
         let status = Command::new("kill")
             .arg("-9")
             .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
             .stdout(Stdio::null())
             .status()
             .unwrap();

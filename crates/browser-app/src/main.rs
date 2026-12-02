@@ -103,13 +103,25 @@ fn run_automation(args: &[String], addr: &str) -> Result<(), String> {
         token,
         exe,
         data_dir,
-        // Unix socket paths are limited to ~104 bytes on macOS.
-        socket_dir: PathBuf::from("/tmp").join(format!("rb-auto-{pid}")),
+        // Unix socket paths are limited to ~104 bytes on macOS; Windows uses
+        // named pipes and can take the regular temp directory.
+        socket_dir: short_socket_dir(&format!("rb-auto-{pid}")),
         host_file: content_host_file(args),
         max_tabs,
         max_queue: 64,
         exit_on_stdin_eof: args.iter().any(|a| a == "--automation-exit-on-stdin-eof"),
     })
+}
+
+fn short_socket_dir(name: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/tmp").join(name)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(name)
+    }
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
