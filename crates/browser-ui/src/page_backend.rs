@@ -1042,6 +1042,114 @@ impl PageBackend {
         }
     }
 
+    /// Evaluate JavaScript in `id`. Isolated mode returns an IPC request id;
+    /// in-process mode completes through [`Self::take_script_result`].
+    pub fn evaluate_script(
+        &mut self,
+        id: EngineViewId,
+        script: String,
+    ) -> BrowserResult<Option<u64>> {
+        match self {
+            Self::Isolated {
+                sessions,
+                view_sessions,
+                active_session,
+                ..
+            } => {
+                let key = view_sessions
+                    .get(&id.0)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                let session = sessions.get_mut(&key).ok_or_else(|| {
+                    BrowserError::engine(format!("no content session for tab {}", id.0))
+                })?;
+                Ok(Some(session.remote.evaluate_script(id.0, script)?))
+            }
+            Self::Legacy(engine) => {
+                engine.evaluate_javascript(id, script)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Collect a finished script evaluation started by [`Self::evaluate_script`].
+    pub fn take_script_result(
+        &mut self,
+        request_id: Option<u64>,
+        tab: EngineViewId,
+    ) -> Option<Result<serde_json::Value, String>> {
+        match self {
+            Self::Isolated {
+                sessions,
+                view_sessions,
+                active_session,
+                ..
+            } => {
+                let rid = request_id?;
+                let key = view_sessions
+                    .get(&tab.0)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                let session = sessions.get_mut(&key)?;
+                match session.remote.take_reply(rid)? {
+                    ContentToBrowser::ScriptResult { result, .. } => Some(result),
+                    other => Some(Err(format!("unexpected script reply: {other:?}"))),
+                }
+            }
+            Self::Legacy(engine) => engine.take_script_result(),
+        }
+    }
+
+    /// Cookie header for `url`. Isolated mode returns a request id to poll.
+    pub fn request_cookie_header(
+        &mut self,
+        tab: EngineViewId,
+        url: Url,
+    ) -> BrowserResult<Option<(u64, String)>> {
+        match self {
+            Self::Isolated {
+                sessions,
+                view_sessions,
+                active_session,
+                ..
+            } => {
+                let key = view_sessions
+                    .get(&tab.0)
+                    .cloned()
+                    .unwrap_or_else(|| active_session.clone());
+                let session = sessions.get_mut(&key).ok_or_else(|| {
+                    BrowserError::engine(format!("no content session for tab {}", tab.0))
+                })?;
+                Ok(Some((session.remote.get_cookies(url)?, String::new())))
+            }
+            Self::Legacy(engine) => Ok(Some((0, engine.cookie_header_for_url(&url)))),
+        }
+    }
+
+    /// Finish a cookie request started by [`Self::request_cookie_header`].
+    pub fn take_cookie_header(&mut self, request_id: u64) -> Option<String> {
+        match self {
+            Self::Isolated { sessions, .. } => {
+                for session in sessions.values_mut() {
+                    if let Some(reply) = session.remote.take_reply(request_id) {
+                        return match reply {
+                            ContentToBrowser::Cookies { cookies } => Some(
+                                cookies
+                                    .into_iter()
+                                    .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                                    .collect::<Vec<_>>()
+                                    .join("; "),
+                            ),
+                            _ => Some(String::new()),
+                        };
+                    }
+                }
+                None
+            }
+            Self::Legacy(_) => None,
+        }
+    }
+
     pub fn apply_route(&mut self, route: &Route) -> BrowserResult<()> {
         match self {
             Self::Isolated { .. } => {

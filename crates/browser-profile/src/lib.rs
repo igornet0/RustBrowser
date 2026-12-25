@@ -17,7 +17,10 @@ mod window_lock;
 
 pub use bookmarks::{Bookmark, BookmarkFolder, BookmarkId, BookmarkStore};
 pub use detect::{discover_browsers, import_from_detected, BrowserKind, DetectedBrowser};
-pub use downloads::{Download, DownloadId, DownloadManager, DownloadState};
+pub use downloads::{
+    Download, DownloadId, DownloadManager, DownloadPostprocess, DownloadSpec, DownloadState,
+    YtDlpFormat,
+};
 pub use history::{HistoryEntry, HistoryStore};
 pub use import::{import_path, ImportSummary, ImportedTab};
 pub use passwords::{
@@ -31,8 +34,9 @@ pub use profile::{
 };
 pub use session::{atomic_write_json, SessionState, SessionStore, SessionTab, WindowState};
 pub use settings::{
-    apply_local_host_overrides, format_hosts_file, sync_local_hosts_file, ColorScheme,
-    LocalHostEntry, NetworkMode, Settings, StartupBehavior, Theme, UiLanguage,
+    apply_local_host_overrides, default_download_directory, format_hosts_file,
+    resolve_download_directory, sync_local_hosts_file, ColorScheme, LocalHostEntry, NetworkMode,
+    Settings, StartupBehavior, Theme, UiLanguage,
 };
 pub use store::ProfileStore;
 pub use window_lock::ProfileLock;

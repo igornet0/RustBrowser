@@ -68,6 +68,7 @@ storage directory. See [CONTAINERS.md](CONTAINERS.md).
 | Window | `winit` 0.30 |
 | Chrome | `egui` + `egui_glow` |
 | TLS | Servo / rustls + `aws-lc-rs` |
+| Media | GStreamer (`media` feature, default on). After playback starts, the toolbar offers a download menu for format and quality. |
 
 In-process flow: window + `WindowRenderingContext` / offscreen page surface,
 `ServoBuilder` → `WebView` per tab, paint under egui chrome.

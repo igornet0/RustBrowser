@@ -10,7 +10,8 @@
 //! [`prepare_media_platform`] mirrors that layout by linking the host's
 //! GStreamer plugins into `<exe dir>/lib`. It is a no-op when the `media`
 //! feature is off, on non-macOS targets (there Servo uses the normal registry),
-//! and when the plugin directory is already correct.
+//! and when the plugin directory is already correct. Default builds enable
+//! `media`.
 
 #[cfg(all(feature = "media", target_os = "macos"))]
 use std::path::{Path, PathBuf};

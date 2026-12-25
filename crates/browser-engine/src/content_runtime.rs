@@ -394,6 +394,14 @@ impl ContentRuntime {
                 include_str!("compat_shims.js").to_string(),
                 None,
             )));
+            manager.add_script(Rc::new(UserScript::new(
+                include_str!("youtube_compat.js").to_string(),
+                None,
+            )));
+            manager.add_script(Rc::new(UserScript::new(
+                include_str!("media_playback.js").to_string(),
+                None,
+            )));
             if options.automation {
                 manager.add_script(Rc::new(UserScript::new(
                     include_str!("network_hook.js").to_string(),

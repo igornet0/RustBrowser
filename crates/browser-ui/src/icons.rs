@@ -13,6 +13,7 @@ pub enum Icon {
     Star,
     StarFilled,
     Download,
+    MediaDownload,
     Shield,
     ShieldOff,
     User,
@@ -122,6 +123,55 @@ pub fn paint(ui: &Ui, icon: Icon, rect: Rect, color: Color32) {
                 [
                     Pos2::new(c.x - s * 0.7, c.y + s * 0.7),
                     Pos2::new(c.x + s * 0.7, c.y + s * 0.7),
+                ],
+                stroke,
+            );
+        }
+        Icon::MediaDownload => {
+            // Film frame + play mark, distinct from the downloads tray icon.
+            let frame = Rect::from_center_size(
+                Pos2::new(c.x - s * 0.08, c.y - s * 0.08),
+                Vec2::new(s * 1.45, s * 1.15),
+            );
+            p.rect_stroke(frame, 2.0, stroke, egui::StrokeKind::Middle);
+            p.line_segment(
+                [
+                    Pos2::new(frame.left() + s * 0.22, frame.top()),
+                    Pos2::new(frame.left() + s * 0.22, frame.bottom()),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(frame.right() - s * 0.22, frame.top()),
+                    Pos2::new(frame.right() - s * 0.22, frame.bottom()),
+                ],
+                stroke,
+            );
+            let play = [
+                Pos2::new(c.x - s * 0.18, c.y - s * 0.32),
+                Pos2::new(c.x - s * 0.18, c.y + s * 0.16),
+                Pos2::new(c.x + s * 0.28, c.y - s * 0.08),
+            ];
+            p.add(Shape::convex_polygon(play.to_vec(), color, Stroke::NONE));
+            p.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.42, c.y + s * 0.18),
+                    Pos2::new(c.x + s * 0.42, c.y + s * 0.72),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.22, c.y + s * 0.48),
+                    Pos2::new(c.x + s * 0.42, c.y + s * 0.74),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.62, c.y + s * 0.48),
+                    Pos2::new(c.x + s * 0.42, c.y + s * 0.74),
                 ],
                 stroke,
             );

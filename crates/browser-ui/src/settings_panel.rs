@@ -1298,9 +1298,45 @@ fn draw_downloads_settings(ui: &mut egui::Ui, controller: &mut BrowserController
     let lang = controller.store.settings.language;
     widgets::caption(ui, i18n::t(lang, "downloads"));
     ui.add_space(space::SM);
-    if widgets::ghost_button(ui, i18n::t(lang, "open_downloads")).clicked() {
-        controller.show_downloads = true;
-    }
+    widgets::caption(ui, i18n::t(lang, "download_folder"));
+    ui.add_space(space::SM);
+    ui.label(
+        RichText::new(
+            controller
+                .store
+                .settings
+                .download_directory
+                .display()
+                .to_string(),
+        )
+        .size(12.0)
+        .color(theme::current().text_tertiary),
+    );
+    ui.add_space(space::SM);
+    ui.horizontal(|ui| {
+        if widgets::ghost_button(ui, i18n::t(lang, "choose_download_folder")).clicked() {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                controller.store.settings.download_directory = path;
+                if let Err(err) = controller.store.save_settings() {
+                    controller.push_status(err.to_string());
+                } else {
+                    controller.push_status(i18n::t(lang, "saved"));
+                }
+            }
+        }
+        if widgets::ghost_button(ui, i18n::t(lang, "reset_download_folder")).clicked() {
+            controller.store.settings.download_directory =
+                browser_profile::default_download_directory();
+            if let Err(err) = controller.store.save_settings() {
+                controller.push_status(err.to_string());
+            } else {
+                controller.push_status(i18n::t(lang, "saved"));
+            }
+        }
+        if widgets::ghost_button(ui, i18n::t(lang, "open_downloads")).clicked() {
+            controller.show_downloads = true;
+        }
+    });
 }
 
 fn draw_library_hint(ui: &mut egui::Ui, controller: &mut BrowserController) {

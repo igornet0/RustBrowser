@@ -206,6 +206,36 @@ pub struct BrowserController {
     pub zoom_wheel_accum: f32,
     /// When the current wheel-zoom gesture started (to decay the accumulator).
     pub zoom_wheel_last: Option<std::time::Instant>,
+    /// Download menu for media that has started playing on the active tab.
+    pub show_media_menu: bool,
+    pub media_playback: crate::media_menu::MediaPlayback,
+    pub media_quality: usize,
+    pub media_format: crate::media_menu::MediaFormat,
+    media_probe_at: Option<std::time::Instant>,
+    media_probe: Option<(TabId, Option<u64>)>,
+    pending_media_download: Option<PendingMediaDownload>,
+    pending_media_blob: Option<PendingMediaBlob>,
+}
+
+struct PendingMediaDownload {
+    cookie_rid: Option<u64>,
+    cookie_header: Option<String>,
+    choice: crate::media_menu::MediaChoice,
+    format: crate::media_menu::MediaFormat,
+}
+
+struct PendingMediaBlob {
+    tab: TabId,
+    start_rid: Option<Option<u64>>,
+    poll_rid: Option<Option<u64>>,
+    filename: String,
+    url: url::Url,
+    postprocess: browser_profile::DownloadPostprocess,
+    bytes: Vec<u8>,
+    page_url: String,
+    title: String,
+    format: crate::media_menu::MediaFormat,
+    cookie_header: Option<String>,
 }
 
 impl BrowserController {
@@ -438,6 +468,14 @@ impl BrowserController {
             tab_zoom: std::collections::HashMap::new(),
             zoom_wheel_accum: 0.0,
             zoom_wheel_last: None,
+            show_media_menu: false,
+            media_playback: crate::media_menu::MediaPlayback::default(),
+            media_quality: 0,
+            media_format: crate::media_menu::MediaFormat::Original,
+            media_probe_at: None,
+            media_probe: None,
+            pending_media_download: None,
+            pending_media_blob: None,
         })
     }
 
@@ -557,6 +595,7 @@ impl BrowserController {
         self.show_main_menu = false;
         self.show_profile_popover = false;
         self.show_vpn_popover = false;
+        self.show_media_menu = false;
         self.tab_context_menu = None;
         self.home_search.clear();
         self.history_cache = None;
@@ -1915,6 +1954,381 @@ impl BrowserController {
         }
     }
 
+    /// True while a media probe or cookie lookup still needs another UI tick.
+    pub fn media_tick_pending(&self) -> bool {
+        self.media_probe.is_some()
+            || self.pending_media_download.is_some()
+            || self.pending_media_blob.is_some()
+    }
+
+    /// Poll started media on the active tab and finish a pending media download.
+    pub fn tick_media(&mut self, engine: &mut PageBackend) -> bool {
+        let mut dirty = false;
+        if self.finish_pending_media_download(engine) {
+            dirty = true;
+        }
+        if self.finish_pending_media_blob(engine) {
+            dirty = true;
+        }
+        if self.pending_media_blob.is_some() {
+            return dirty;
+        }
+        if let Some((tab, rid)) = self.media_probe {
+            if let Some(result) = engine.take_script_result(rid, EngineViewId(tab)) {
+                self.media_probe = None;
+                match result {
+                    Ok(value) => {
+                        let next = crate::media_menu::parse_playback(&value);
+                        if next.active != self.media_playback.active
+                            || next.choices.len() != self.media_playback.choices.len()
+                        {
+                            dirty = true;
+                        }
+                        if !next.active {
+                            self.show_media_menu = false;
+                        }
+                        if self.media_quality >= next.choices.len() {
+                            self.media_quality = 0;
+                        }
+                        self.media_playback = next;
+                    }
+                    Err(_) => {}
+                }
+            } else if self
+                .media_probe_at
+                .map(|at| at.elapsed() >= std::time::Duration::from_secs(3))
+                .unwrap_or(false)
+            {
+                self.media_probe = None;
+            }
+            return dirty;
+        }
+        let due = self
+            .media_probe_at
+            .map(|at| at.elapsed() >= std::time::Duration::from_millis(700))
+            .unwrap_or(true);
+        if !due {
+            return dirty;
+        }
+        let tab = self.browser.active_tab;
+        let settings = is_settings_url(self.browser.active().ok().and_then(|t| t.url.as_ref()))
+            || is_new_tab_url(self.browser.active().ok().and_then(|t| t.url.as_ref()));
+        if settings {
+            if self.media_playback.active {
+                self.media_playback = crate::media_menu::MediaPlayback::default();
+                self.show_media_menu = false;
+                dirty = true;
+            }
+            self.media_probe_at = Some(std::time::Instant::now());
+            return dirty;
+        }
+        match engine.evaluate_script(
+            EngineViewId(tab),
+            crate::media_menu::MEDIA_PROBE_SCRIPT.to_string(),
+        ) {
+            Ok(rid) => {
+                self.media_probe = Some((tab, rid));
+                self.media_probe_at = Some(std::time::Instant::now());
+            }
+            Err(_) => {
+                self.media_probe_at = Some(std::time::Instant::now());
+            }
+        }
+        dirty
+    }
+
+    pub fn start_media_download(&mut self, engine: &mut PageBackend) {
+        let Some(choice) = self.media_playback.choices.get(self.media_quality).cloned() else {
+            return;
+        };
+        let format = self.media_format;
+        let cookie_source = if choice.via_blob || choice.via_ytdlp {
+            self.media_playback.page_url.as_str()
+        } else {
+            choice.url.as_str()
+        };
+        let cookie_url = url::Url::parse(cookie_source)
+            .or_else(|_| url::Url::parse(&self.media_playback.page_url))
+            .unwrap_or_else(|_| url::Url::parse("https://localhost/").expect("localhost url"));
+        match engine.request_cookie_header(EngineViewId(self.browser.active_tab), cookie_url) {
+            Ok(Some((0, header))) => {
+                self.pending_media_download = Some(PendingMediaDownload {
+                    cookie_rid: None,
+                    cookie_header: Some(header),
+                    choice,
+                    format,
+                });
+                let _ = self.finish_pending_media_download(engine);
+            }
+            Ok(Some((rid, _))) => {
+                self.pending_media_download = Some(PendingMediaDownload {
+                    cookie_rid: Some(rid),
+                    cookie_header: None,
+                    choice,
+                    format,
+                });
+            }
+            Ok(None) | Err(_) => {
+                self.pending_media_download = Some(PendingMediaDownload {
+                    cookie_rid: None,
+                    cookie_header: Some(String::new()),
+                    choice,
+                    format,
+                });
+                let _ = self.finish_pending_media_download(engine);
+            }
+        }
+        self.show_media_menu = false;
+    }
+
+    fn finish_pending_media_download(&mut self, engine: &mut PageBackend) -> bool {
+        let Some(pending) = self.pending_media_download.as_mut() else {
+            return false;
+        };
+        if pending.cookie_header.is_none() {
+            let Some(rid) = pending.cookie_rid else {
+                return false;
+            };
+            let Some(header) = engine.take_cookie_header(rid) else {
+                return false;
+            };
+            pending.cookie_header = Some(header);
+        }
+        let pending = self.pending_media_download.take().expect("pending media download");
+        let header = pending.cookie_header.filter(|value| !value.is_empty());
+        match crate::media_menu::download_spec(
+            &self.media_playback,
+            &pending.choice,
+            pending.format,
+            header.clone(),
+        ) {
+            Ok(spec) if pending.choice.via_blob => {
+                let filename = spec
+                    .filename
+                    .clone()
+                    .unwrap_or_else(|| "media.mp4".into());
+                match engine.evaluate_script(
+                    EngineViewId(self.browser.active_tab),
+                    crate::media_menu::media_export_start_script(&pending.choice.url),
+                ) {
+                    Ok(rid) => {
+                        self.pending_media_blob = Some(PendingMediaBlob {
+                            tab: self.browser.active_tab,
+                            start_rid: Some(rid),
+                            poll_rid: None,
+                            filename,
+                            url: spec.url,
+                            postprocess: spec.postprocess,
+                            bytes: Vec::new(),
+                            page_url: self.media_playback.page_url.clone(),
+                            title: self.media_playback.title.clone(),
+                            format: pending.format,
+                            cookie_header: header,
+                        });
+                        self.push_status("Download started");
+                    }
+                    Err(err) => {
+                        error!(?err, "media blob export errors");
+                        let page_url = self.media_playback.page_url.clone();
+                        let title = self.media_playback.title.clone();
+                        if !self.start_page_ytdlp_download(
+                            &page_url,
+                            &title,
+                            pending.format,
+                            header,
+                        ) {
+                            self.push_status(err.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(spec) => match self.store.downloads.start_with(spec) {
+                Ok(_) => {
+                    self.downloads_cache = None;
+                    self.show_downloads = true;
+                    self.push_status("Download started");
+                }
+                Err(err) => {
+                    error!(?err, "media download errors");
+                    self.push_status(err.to_string());
+                }
+            },
+            Err(err) => self.push_status(err),
+        }
+        true
+    }
+
+    fn finish_pending_media_blob(&mut self, engine: &mut PageBackend) -> bool {
+        let Some(pending) = self.pending_media_blob.as_mut() else {
+            return false;
+        };
+        if let Some(rid) = pending.start_rid {
+            let Some(result) = engine.take_script_result(rid, EngineViewId(pending.tab)) else {
+                return false;
+            };
+            pending.start_rid = None;
+            if let Err(err) = result {
+                let pending = self.pending_media_blob.take().expect("pending media blob");
+                if !self.start_page_ytdlp_download(
+                    &pending.page_url,
+                    &pending.title,
+                    pending.format,
+                    pending.cookie_header,
+                ) {
+                    self.push_status(err);
+                }
+                return true;
+            }
+        }
+        if pending.poll_rid.is_none() {
+            match engine.evaluate_script(
+                EngineViewId(pending.tab),
+                crate::media_menu::MEDIA_EXPORT_POLL_SCRIPT.to_string(),
+            ) {
+                Ok(rid) => pending.poll_rid = Some(rid),
+                Err(err) => {
+                    let pending = self.pending_media_blob.take().expect("pending media blob");
+                    if !self.start_page_ytdlp_download(
+                        &pending.page_url,
+                        &pending.title,
+                        pending.format,
+                        pending.cookie_header,
+                    ) {
+                        self.push_status(err.to_string());
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        let rid = pending.poll_rid.expect("blob poll rid");
+        let Some(result) = engine.take_script_result(rid, EngineViewId(pending.tab)) else {
+            return false;
+        };
+        pending.poll_rid = None;
+        let value = match result {
+            Ok(value) => value,
+            Err(err) => {
+                let pending = self.pending_media_blob.take().expect("pending media blob");
+                if !self.start_page_ytdlp_download(
+                    &pending.page_url,
+                    &pending.title,
+                    pending.format,
+                    pending.cookie_header,
+                ) {
+                    self.push_status(err);
+                }
+                return true;
+            }
+        };
+        let status = value.get("status").and_then(|v| v.as_str()).unwrap_or("idle");
+        if status == "pending" {
+            return false;
+        }
+        if status != "ready" {
+            let err = value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("media export failed")
+                .to_string();
+            let pending = self.pending_media_blob.take().expect("pending media blob");
+            if !self.start_page_ytdlp_download(
+                &pending.page_url,
+                &pending.title,
+                pending.format,
+                pending.cookie_header,
+            ) {
+                self.push_status(err);
+            }
+            return true;
+        }
+        if let Some(chunk) = value.get("chunk").and_then(|v| v.as_str()) {
+            match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, chunk) {
+                Ok(bytes) => pending.bytes.extend_from_slice(&bytes),
+                Err(err) => {
+                    let pending = self.pending_media_blob.take().expect("pending media blob");
+                    if !self.start_page_ytdlp_download(
+                        &pending.page_url,
+                        &pending.title,
+                        pending.format,
+                        pending.cookie_header,
+                    ) {
+                        self.push_status(err.to_string());
+                    }
+                    return true;
+                }
+            }
+        }
+        let done = value.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !done {
+            return false;
+        }
+        let pending = self.pending_media_blob.take().expect("pending media blob");
+        match self.store.downloads.save_bytes(
+            pending.url,
+            pending.filename,
+            pending.bytes,
+            pending.postprocess,
+        ) {
+            Ok(_) => {
+                self.downloads_cache = None;
+                self.show_downloads = true;
+                self.push_status("Download started");
+            }
+            Err(err) => {
+                error!(?err, "media blob save errors");
+                self.push_status(err.to_string());
+            }
+        }
+        true
+    }
+
+    fn start_page_ytdlp_download(
+        &mut self,
+        page_url: &str,
+        title: &str,
+        format: crate::media_menu::MediaFormat,
+        cookie_header: Option<String>,
+    ) -> bool {
+        let page_url = page_url.to_string();
+        let Ok(url) = url::Url::parse(&page_url) else {
+            return false;
+        };
+        if url.scheme() != "http" && url.scheme() != "https" {
+            return false;
+        }
+        let playback = crate::media_menu::MediaPlayback {
+            active: true,
+            page_url: page_url.clone(),
+            title: title.to_string(),
+            choices: Vec::new(),
+        };
+        let choice = crate::media_menu::MediaChoice {
+            label: "Page".into(),
+            kind: crate::media_menu::MediaChoiceKind::Video,
+            url: page_url,
+            audio_url: None,
+            height: None,
+            via_blob: false,
+            via_ytdlp: true,
+        };
+        match crate::media_menu::download_spec(&playback, &choice, format, cookie_header) {
+            Ok(spec) => match self.store.downloads.start_with(spec) {
+                Ok(_) => {
+                    self.downloads_cache = None;
+                    self.show_downloads = true;
+                    self.push_status("Download started");
+                    true
+                }
+                Err(err) => {
+                    error!(?err, "media yt-dlp fallback errors");
+                    false
+                }
+            },
+            Err(_) => false,
+        }
+    }
+
     pub fn download_active(&mut self) {
         let Ok(tab) = self.browser.active() else {
             return;
@@ -1934,7 +2348,7 @@ impl BrowserController {
         }
     }
 
-    pub fn save_session(&self, window: WindowState) {
+    pub fn save_session(&mut self, window: WindowState) {
         self.save_profile_session(
             self.active_profile_key().as_deref(),
             &self.store.session,
@@ -1985,7 +2399,7 @@ impl BrowserController {
     }
 
     /// Persist every profile's tabs in a mixed-profile window.
-    pub fn save_all_sessions(&self, window: WindowState) {
+    pub fn save_all_sessions(&mut self, window: WindowState) {
         self.save_session(window.clone());
         for profile in self.profiles.list().to_vec() {
             let key = profile.id.to_string();

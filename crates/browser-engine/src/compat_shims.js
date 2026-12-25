@@ -345,6 +345,33 @@
     };
   }
 
+  // Homebrew GStreamer can decode H.264 via libav/VideoToolbox, but Servo's
+  // registry scanner only reports video/mp4 when the decoder advertises a
+  // fixed profile list. Sites that trust canPlayType('') skip otherwise
+  // playable MP4 files.
+  try {
+    const proto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+    if (proto && typeof proto.canPlayType === 'function' && !proto.__rbCanPlayType) {
+      const original = proto.canPlayType;
+      proto.canPlayType = function (type) {
+        const result = original.call(this, type);
+        if (result) return result;
+        const value = String(type || '').toLowerCase();
+        if (
+          value.indexOf('video/mp4') === 0 ||
+          value.indexOf('audio/mp4') === 0 ||
+          value.indexOf('video/x-m4v') === 0 ||
+          value.indexOf('audio/x-m4a') === 0 ||
+          value.indexOf('audio/aac') === 0
+        ) {
+          return 'maybe';
+        }
+        return result;
+      };
+      proto.__rbCanPlayType = true;
+    }
+  } catch (_) {}
+
   // Scheduler API: enough for libraries that feature-detect it.
   if (typeof window.scheduler === 'undefined') {
     window.scheduler = {

@@ -9,6 +9,7 @@ mod containers;
 mod controller;
 mod i18n;
 mod icons;
+mod media_menu;
 mod page_backend;
 mod settings_panel;
 mod session_lru;

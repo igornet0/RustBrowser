@@ -133,6 +133,8 @@ pub struct ServoEngine {
     /// `RUST_BROWSER_DIAG=1`: drain page diagnostics over tracing.
     diag: bool,
     last_diag: std::time::Instant,
+    /// Latest completed chrome script evaluation, if any.
+    script_result: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
 }
 
 impl ServoEngine {
@@ -217,6 +219,14 @@ impl ServoEngine {
                 include_str!("compat_shims.js").to_string(),
                 None,
             )));
+            manager.add_script(Rc::new(UserScript::new(
+                include_str!("youtube_compat.js").to_string(),
+                None,
+            )));
+            manager.add_script(Rc::new(UserScript::new(
+                include_str!("media_playback.js").to_string(),
+                None,
+            )));
             if diag {
                 manager.add_script(Rc::new(UserScript::new(
                     include_str!("diag_hook.js").to_string(),
@@ -244,6 +254,7 @@ impl ServoEngine {
             modifiers: ModifiersState::default(),
             diag,
             last_diag: std::time::Instant::now(),
+            script_result: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -370,6 +381,48 @@ impl ServoEngine {
 
     pub fn site_data(&self) -> crate::site_data::SiteDataManager<'_> {
         crate::site_data::SiteDataManager::new(&self.servo)
+    }
+
+    /// Cookie header for `url`, including HttpOnly cookies.
+    pub fn cookie_header_for_url(&self, url: &Url) -> String {
+        self.servo
+            .site_data_manager()
+            .cookies_for_url(url.clone(), servo::CookieSource::HTTP)
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Start a script evaluation on `id`. The result is collected with
+    /// [`Self::take_script_result`] after the engine spins.
+    pub fn evaluate_javascript(&mut self, id: EngineViewId, script: String) -> BrowserResult<()> {
+        let view = self
+            .views
+            .get(&id)
+            .ok_or_else(|| BrowserError::engine(format!("unknown view {id:?}")))?;
+        if let Ok(mut slot) = self.script_result.lock() {
+            *slot = None;
+        }
+        let slot = self.script_result.clone();
+        view.webview.evaluate_javascript(script, move |result| {
+            let mapped = result
+                .map(|value| js_value_to_json(&value))
+                .map_err(|err| format!("script error: {err:?}"));
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(mapped);
+            }
+        });
+        self.servo.spin_event_loop();
+        Ok(())
+    }
+
+    /// Take the latest finished script result, if evaluation has completed.
+    pub fn take_script_result(&self) -> Option<Result<serde_json::Value, String>> {
+        self.script_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Resize the parent window GL surface (full window, including chrome).
@@ -1037,5 +1090,27 @@ fn permission_feature_name(feature: PermissionFeature) -> &'static str {
         PermissionFeature::Notifications => "notifications",
         PermissionFeature::Push => "notifications",
         _ => "other",
+    }
+}
+
+fn js_value_to_json(value: &JSValue) -> serde_json::Value {
+    use serde_json::{json, Value};
+    match value {
+        JSValue::Undefined | JSValue::Null => Value::Null,
+        JSValue::Boolean(b) => Value::Bool(*b),
+        JSValue::Number(n) => serde_json::Number::from_f64(*n)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        JSValue::String(s) => Value::String(s.clone()),
+        JSValue::Element(id) => json!({ "$type": "element", "id": id }),
+        JSValue::ShadowRoot(id) => json!({ "$type": "shadow_root", "id": id }),
+        JSValue::Frame(id) => json!({ "$type": "frame", "id": id }),
+        JSValue::Window(id) => json!({ "$type": "window", "id": id }),
+        JSValue::Array(items) => Value::Array(items.iter().map(js_value_to_json).collect()),
+        JSValue::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), js_value_to_json(v)))
+                .collect(),
+        ),
     }
 }

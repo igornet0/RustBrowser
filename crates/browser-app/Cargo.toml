@@ -11,7 +11,7 @@ name = "rust-browser"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["media"]
 # Forward media playback support (GStreamer) to the engine.
 media = ["browser-engine/media"]
 

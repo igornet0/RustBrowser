@@ -406,7 +406,7 @@ impl Default for Settings {
             color_scheme: ColorScheme::Violet,
             language: UiLanguage::English,
             default_zoom: 1.0,
-            download_directory: PathBuf::from("downloads"),
+            download_directory: default_download_directory(),
             restore_previous_session: true,
             home_background: None,
             network_mode: NetworkMode::Direct,
@@ -448,6 +448,34 @@ impl Settings {
             "about:newtab" | "about:home" | "about:blank" | ""
         )
     }
+
+    /// Resolve the download folder, migrating the old profile-relative `downloads` default.
+    pub fn resolved_download_directory(&self, profile_root: &Path) -> PathBuf {
+        resolve_download_directory(&self.download_directory, profile_root)
+    }
+}
+
+/// System Downloads folder, or `~/Downloads` when the OS does not expose one.
+pub fn default_download_directory() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        .or_else(|| {
+            directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Downloads"))
+        })
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}
+
+pub fn resolve_download_directory(configured: &Path, profile_root: &Path) -> PathBuf {
+    if configured.as_os_str().is_empty()
+        || configured == Path::new("downloads")
+        || configured == profile_root.join("downloads")
+    {
+        return default_download_directory();
+    }
+    if configured.is_relative() {
+        return profile_root.join(configured);
+    }
+    configured.to_path_buf()
 }
 
 #[cfg(test)]
@@ -492,6 +520,14 @@ mod tests {
         assert_eq!(loaded.color_scheme, ColorScheme::Violet);
         assert_eq!(loaded.language, UiLanguage::English);
         assert!(loaded.local_hosts.is_empty());
+        let resolved = loaded.resolved_download_directory(dir.path());
+        assert_eq!(resolved, default_download_directory());
+    }
+
+    #[test]
+    fn default_download_directory_is_system_downloads() {
+        let dir = default_download_directory();
+        assert!(dir.ends_with("Downloads") || dir.ends_with("downloads"));
     }
 
     #[test]

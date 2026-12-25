@@ -213,7 +213,8 @@ pub fn draw_chrome(
                 ui.add_space(space::SM);
 
                 // Address bar takes remaining width minus trailing actions
-                let trailing = size::ICON_BTN * 5.0 + 16.0;
+                let trailing_icons = if controller.media_playback.active { 6.0 } else { 5.0 };
+                let trailing = size::ICON_BTN * trailing_icons + 16.0;
                 let addr_w = (ui.available_width() - trailing).max(120.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(addr_w, size::ADDR_H),
@@ -264,6 +265,23 @@ pub fn draw_chrome(
                     controller.tab_context_menu = None;
                 }
 
+                if controller.media_playback.active
+                    && icons::icon_button(
+                        ui,
+                        Icon::MediaDownload,
+                        i18n::t(lang, "download_media"),
+                        true,
+                        controller.show_media_menu,
+                    )
+                    .clicked()
+                {
+                    controller.show_media_menu = !controller.show_media_menu;
+                    controller.show_vpn_popover = false;
+                    controller.show_profile_popover = false;
+                    controller.show_main_menu = false;
+                    controller.tab_context_menu = None;
+                }
+
                 if icons::icon_button(ui, Icon::Download, i18n::t(lang, "downloads"), true, false)
                     .clicked()
                 {
@@ -305,6 +323,7 @@ pub fn draw_chrome(
     // Popovers (anchored near top-right)
     crate::containers::draw_tab_context_menu(&ctx, controller, engine);
     draw_vpn_popover(&ctx, controller, engine);
+    draw_media_popover(&ctx, controller, engine);
     draw_profile_popover(&ctx, controller, engine);
     draw_main_menu(&ctx, controller, engine);
 
@@ -706,6 +725,91 @@ fn home_link_row(ui: &mut egui::Ui, title: &str, subtitle: &str) -> egui::Respon
     resp
 }
 
+fn draw_media_popover(
+    ctx: &egui::Context,
+    controller: &mut BrowserController,
+    engine: &mut PageBackend,
+) {
+    if !controller.show_media_menu || !controller.media_playback.active {
+        return;
+    }
+    let t = theme::current();
+    let lang = controller.store.settings.language;
+    egui::Window::new("media_pop")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::RIGHT_TOP, [-12.0, 84.0])
+        .fixed_size([280.0, 0.0])
+        .frame(
+            egui::Frame::new()
+                .fill(t.surface_raised)
+                .stroke(Stroke::new(1.0_f32, t.border))
+                .corner_radius(CornerRadius::same(radius::LG as u8))
+                .inner_margin(egui::Margin::same(space::LG as i8))
+                .shadow(egui::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: t.shadow,
+                }),
+        )
+        .show(ctx, |ui| {
+            ui.label(RichText::new(i18n::t(lang, "download_media")).strong());
+            if !controller.media_playback.title.is_empty() {
+                ui.label(
+                    RichText::new(&controller.media_playback.title)
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            }
+            ui.add_space(space::MD);
+            ui.label(
+                RichText::new(i18n::t(lang, "media_quality"))
+                    .size(11.0)
+                    .color(t.text_tertiary),
+            );
+            let choices = controller.media_playback.choices.clone();
+            for (index, choice) in choices.iter().enumerate() {
+                let selected = controller.media_quality == index;
+                let prefix = match choice.kind {
+                    crate::media_menu::MediaChoiceKind::Audio => i18n::t(lang, "media_audio"),
+                    crate::media_menu::MediaChoiceKind::Video => i18n::t(lang, "media_video"),
+                };
+                if ui
+                    .selectable_label(selected, format!("{prefix} · {}", choice.label))
+                    .clicked()
+                {
+                    controller.media_quality = index;
+                }
+            }
+            ui.add_space(space::SM);
+            ui.label(
+                RichText::new(i18n::t(lang, "media_format"))
+                    .size(11.0)
+                    .color(t.text_tertiary),
+            );
+            ui.horizontal(|ui| {
+                for format in [
+                    crate::media_menu::MediaFormat::Original,
+                    crate::media_menu::MediaFormat::Mp4,
+                    crate::media_menu::MediaFormat::Mp3,
+                ] {
+                    if ui
+                        .selectable_label(controller.media_format == format, format.label())
+                        .clicked()
+                    {
+                        controller.media_format = format;
+                    }
+                }
+            });
+            ui.add_space(space::MD);
+            if widgets::primary_button(ui, i18n::t(lang, "media_download_action")).clicked() {
+                controller.start_media_download(engine);
+            }
+        });
+}
+
 fn draw_vpn_popover(
     ctx: &egui::Context,
     controller: &mut BrowserController,
@@ -1067,6 +1171,7 @@ fn draw_library_windows(
 
     let mut show_downloads = controller.show_downloads;
     if show_downloads {
+        controller.downloads_cache = None;
         controller.ensure_downloads_cache();
         egui::Window::new(i18n::t(lang, "downloads"))
             .open(&mut show_downloads)

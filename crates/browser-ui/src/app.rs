@@ -316,7 +316,7 @@ impl ApplicationHandler<WakerEvent> for App {
         if state.controller.poll_vpn(&mut state.engine) {
             state.window.request_redraw();
         }
-        // Isolated path: drain IPC and flush any coalesced input.
+        // Isolated replies land in `take_reply` only after `poll`.
         if state.engine.is_isolated() {
             let events = state.engine.poll_events();
             state.engine.flush_pending_input();
@@ -324,6 +324,10 @@ impl ApplicationHandler<WakerEvent> for App {
                 apply_events(state, events);
                 state.window.request_redraw();
             }
+        }
+        state.engine.spin();
+        if state.controller.tick_media(&mut state.engine) {
+            state.window.request_redraw();
         }
         let restore = state.engine.take_restore_sessions();
         if !restore.is_empty() {
@@ -368,20 +372,30 @@ impl ApplicationHandler<WakerEvent> for App {
             ));
         } else if state.engine.is_isolated() {
             // Sleep until the reader thread wakes us (IPC) or a heartbeat /
-            // coalesced-input deadline is due. No 60 Hz idle polling.
+            // coalesced-input deadline is due. Media probe still needs a
+            // ~700 ms tick so the download icon can appear after playback.
             let now = Instant::now();
+            let media = now
+                + if state.controller.media_tick_pending() {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(700)
+                };
             let input = state.engine.next_input_deadline().map(|d| now + d);
             let content = state.engine.next_content_deadline().map(|d| now + d);
-            match (input, content) {
-                (Some(a), Some(b)) => {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(a.min(b)))
-                }
-                (Some(a), None) => event_loop.set_control_flow(ControlFlow::WaitUntil(a)),
-                (None, Some(b)) => event_loop.set_control_flow(ControlFlow::WaitUntil(b)),
-                (None, None) => event_loop.set_control_flow(ControlFlow::Wait),
-            }
+            let wake = [input, content, Some(media)]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(media);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            let delay = if state.controller.media_tick_pending() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(700)
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
         }
         // Diagnostics mode must keep ticking even when the page is idle so a
         // blocked script thread is detected.
@@ -810,6 +824,7 @@ fn chrome_ui_blocks_page(state: &Running) -> bool {
         || state.controller.show_import_modal
         || state.controller.show_restore_prompt
         || state.controller.show_vpn_popover
+        || state.controller.show_media_menu
         || state.controller.show_profile_popover
         || state.controller.show_main_menu
         || state.controller.tab_context_menu.is_some()
@@ -855,6 +870,7 @@ fn redraw(state: &mut Running) {
     state.engine.spin();
     let events = state.engine.poll_events();
     apply_events(state, events);
+    let _ = state.controller.tick_media(&mut state.engine);
 
     let mut content_left_points = 0.0_f32;
     let mut content_top_points = (state.toolbar_height_px / state.window.scale_factor()) as f32;

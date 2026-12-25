@@ -5,6 +5,7 @@ Desktop browser powered by Servo.
 ## Features
 
 - Servo HTML/CSS/JS rendering
+- GStreamer `<video>` / `<audio>` playback, with a YouTube fallback player
 - GPU in-process rendering by default; isolated Content Process via `RUST_BROWSER_CONTENT=isolated`
 - Tabs, zoom, history, bookmarks, downloads, session restore
 - Containers (profiles) with separate storage and optional per-container VPN
