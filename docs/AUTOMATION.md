@@ -12,7 +12,7 @@ axum (tokio)
     │  mpsc
     ▼
 one actor thread per session
-    │  Unix IPC (protocol v5)
+    │  IPC (protocol v8)
     ▼
 rust-browser --content-process --automation-content
 ```

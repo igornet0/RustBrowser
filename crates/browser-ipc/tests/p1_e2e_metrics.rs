@@ -31,7 +31,7 @@ use url::Url;
 
 /// Viewport sizes from the acceptance criteria. 5120×2880 exceeds the current
 /// 3 MP framebuffer cap, so the delivered size is printed alongside the
-/// request (the cap is a separate decision — see docs/P1_2_SHM.md).
+/// request (the cap is a separate decision — see docs/FRAME_TRANSPORT.md).
 const SIZES: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (5120, 2880)];
 
 fn browser_exe() -> PathBuf {

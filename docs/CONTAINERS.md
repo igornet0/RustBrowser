@@ -22,7 +22,8 @@ are backfilled on open. Existing profiles are assigned palette colors.
 
 ## Isolation model
 
-Each profile that has tabs gets its own OS Content Process:
+Per-container cookie jars require the isolated Content Process path. On that
+path each profile that has tabs gets its own OS Content Process:
 
 ```
 Browser Process
@@ -35,6 +36,11 @@ Servo `Opts.config_dir` points at the profile's `content/` directory, so the
 cookie jar, localStorage, sessionStorage, IndexedDB, cache and other
 engine-owned storage are scoped to that directory. The Browser Process never
 creates a WebView, so it cannot share another profile's cookie jar.
+
+Default desktop rendering is in-process Servo. That path uses one engine in
+the Browser Process and cannot isolate containers from each other. Isolated
+mode is opt-in (`RUST_BROWSER_CONTENT=isolated`) and is forced when VPN keys,
+VPN intent, or a startup proxy are present.
 
 Per-tab ownership is stored in `Tab.profile_id` and persisted in
 `session.json` (`SessionTab.profile_id`). Restoring a window re-creates each tab
@@ -109,6 +115,7 @@ Settings → Containers provides:
   same per-profile `config_dir`.
 - TUN VPN is host-wide by nature. Container-level routing correctness relies on
   the tunnel's kill switch / TUN routes; proxy transport is fully per-container.
-- The legacy in-process Servo mode (`RUST_BROWSER_CONTENT=inprocess`) cannot
-  provide per-container cookie jars or runtime profile switching. The
-  production isolated Content Process path is required for isolation.
+- Default desktop rendering is in-process Servo. That path cannot give each
+  container its own cookie jar. Per-container isolation needs the Content
+  Process path (`RUST_BROWSER_CONTENT=isolated`, or automatically when VPN /
+  proxy is active).

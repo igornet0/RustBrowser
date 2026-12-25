@@ -1,63 +1,61 @@
 # Crash Recovery
 
-## Levels
+## Tab / content crash
 
-### A — Tab crash (soft)
+Isolated mode: Content Process death is detected by `ContentProcessManager`.
+The Browser stays up, marks affected tabs, respawns with backoff, and restores
+those tabs. Repeated crashes trip a crash-loop lock until the user retries.
 
-```
-notify_crashed
-  → TabState::Crashed
-  → keep TabId / URL / title
-  → destroy WebView
-  → (optional auto) recreate WebView + navigate
-  → TabState::Recovering → Loading → Ready
-```
+In-process mode: a Servo WebView crash is handled inside the Browser Process.
+Recovery is recreate + navigate. This is resilience, not isolation.
 
-UI: “This tab crashed” + **Reload**. Other tabs stay open. Browser stays open.
+UI: crashed tab keeps URL / title; other tabs stay open.
 
-### B — Hang (watchdog)
+## Hang
 
-Background thread monitors heartbeat from the UI/engine loop.
+A watchdog thread watches heartbeats from the UI/engine loop.
 
 ```
 healthy → no progress → suspected → confirmed hang
-  → mark session dirty / write hang note
-  → attempt recovery if main thread returns
-  → else process exit → startup restore from checkpoint
+  → mark session dirty
+  → recover if the main thread returns
+  → else process exit → restore from checkpoint
 ```
 
-Not process isolation — see `P0_LIMITATIONS.md`.
+If the entire process is frozen, userland cannot unwind Servo. Recovery is
+exit + session restore. Slow pages are not treated as hangs; thresholds stay
+conservative.
 
-### C — Browser process crash / kill
+## Browser crash / kill
 
 ```
 startup
   → running.lock present? → unclean exit
-  → load session checkpoint
-  → prompt or auto-restore per settings
+  → load session.json
+  → restore tabs, order, active tab, window geometry, profile
 ```
 
-Minimum restored: tab URLs, order, active tab, window geometry, profile.
+Minimum restored: tab URLs, order, active tab, window geometry, profile id.
 
 ## Session files
 
 ```
-profile/
-├── session.json          # committed checkpoint
-├── session.json.tmp      # atomic write scratch
-└── running.lock          # present while browser runs
+<profile>/
+├── session.json
+├── session.json.tmp
+└── running.lock
 ```
 
-Writes: encode → write tmp → fsync → rename over `session.json`.
+Writes: encode → write tmp → fsync → rename. Checkpoints on tab create/close,
+navigate, switch, periodic timer, and clean shutdown.
 
-Checkpoints (debounced): tab create/close, navigate, switch tab, periodic timer, clean shutdown.
-
-**Never** store passwords or cookies in session JSON.
-
-## Clean vs dirty shutdown
+Never store passwords or cookies in session JSON.
 
 | Event | running.lock | session |
 |-------|--------------|---------|
 | Start | create / replace | load prior |
 | Clean exit | remove | final checkpoint |
 | Crash / kill | left behind | last checkpoint used |
+
+`window.lock` stops two windows from opening the same profile. A stale lock
+from a dead pid is reused. See also [CONTAINERS.md](CONTAINERS.md).

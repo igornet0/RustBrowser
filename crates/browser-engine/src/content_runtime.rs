@@ -48,11 +48,11 @@ pub struct ContentOptions {
 
 /// Minimum spacing between automatically pushed frames on the dirty path.
 ///
-/// The default is 16 ms (a 60 fps ceiling). The readback measurements in
-/// `docs/P1_BENCHMARK.md` show ~4–10 ms up to the 3 MP default, so a 60 fps
-/// budget fits common viewports; larger frames simply take longer between
-/// captures. The dirty flag plus the single-frame-in-flight gate bound the
-/// work either way, so a slower readback delays the next capture instead of
+/// The default is 16 ms (a 60 fps ceiling). Readback is typically a few
+/// milliseconds up to the 3 MP default, so a 60 fps budget fits common
+/// viewports; larger frames simply take longer between captures. See
+/// `docs/FRAME_TRANSPORT.md`. The dirty flag plus the single-frame-in-flight
+/// gate bound the work either way, so a slower readback delays the next capture instead of
 /// queueing stale frames. Set `RUST_BROWSER_FRAME_INTERVAL_MS=33` to restore
 /// the previous ~30 fps / lower-CPU behaviour.
 const DEFAULT_FRAME_INTERVAL_MS: u64 = 16;

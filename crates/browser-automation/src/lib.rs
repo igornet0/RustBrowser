@@ -5,7 +5,7 @@
 //! HTTP client (BoardDo, curl)
 //!     ↓  POST /render, GET /health, /sessions/…
 //! axum (tokio)  ──mpsc──▶  one Actor thread per session
-//!                              ↓  Unix IPC (protocol v5)
+//!                              ↓  IPC (protocol v8)
 //!                          rust-browser --content-process --automation-content
 //! ```
 //!

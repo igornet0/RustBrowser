@@ -2,7 +2,7 @@
 //!
 //! A background thread watches heartbeats from the UI/engine loop.
 //! This is **not** process isolation — if the whole process freezes, recovery
-//! is limited to exit + session restore. See `docs/P0_LIMITATIONS.md`.
+//! is limited to exit + session restore. See `docs/CRASH_RECOVERY.md`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

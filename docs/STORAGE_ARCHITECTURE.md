@@ -1,57 +1,58 @@
 # Storage Architecture
 
+All durable browser data is profile-scoped. There is no global cookie or
+credential pool across containers.
+
+Default profiles root:
+
+`directories::ProjectDirs::from("org", "RustBrowser", "RustBrowser")` →
+`…/profiles/<id>/`
+
 ## Profile layout
 
 ```
-Profile/
-├── History          (history.db)           — browser-profile
-├── Bookmarks        (bookmarks.db)         — browser-profile
-├── Downloads        (downloads.db + dir)   — browser-profile
-├── Credentials      (passwords.db meta + OS keyring / encrypted secret)
-├── Settings         (preferences.json)
-├── Session          (session.json + running.lock)
-├── Cookies          (Servo config_dir / storage/)
-├── LocalStorage     (Servo storage/)
-├── IndexedDB        (Servo, if enabled)    — engine-owned
-└── Cache            (Servo + optional cache/ dir)
+<profile>/
+├── history.db
+├── bookmarks.db
+├── downloads.db + downloads/
+├── passwords.db          # metadata only
+├── permissions.db
+├── preferences.json
+├── session.json          # atomic checkpoint
+├── running.lock
+├── window.lock           # one window per profile
+├── local_hosts
+├── content/              # isolated Servo config_dir (cookies, DOM storage)
+├── storage/              # in-process Servo storage
+├── cache/
+└── vpn/
+    ├── policy.json
+    └── session.json
 ```
 
-All of the above are **profile-scoped**. No intentional global cookie/credential pool across profiles.
+VPN keys live outside the profile: `<app-data>/vpn/keys.json` plus the OS
+keychain. See [VPN.md](VPN.md).
 
 ## Ownership
 
 | Store | Writer | Reader |
 |-------|--------|--------|
-| History/Bookmarks/Downloads/Settings/Session | browser-profile / UI | UI |
-| Credential secrets | CredentialStore (keyring) | Autofill / settings |
-| Cookies / DOM storage | Servo | Servo + SiteDataManager clear/list |
-| HTTP cache | Servo NetworkManager | SiteDataManager / clear cache |
+| History / bookmarks / downloads / settings / session | `browser-profile` / UI | UI |
+| Password secrets | keyring or encrypted file | autofill / settings |
+| Cookies / DOM storage | Servo | Servo + SiteDataManager |
+| HTTP cache | Servo | clear-cache actions |
 
-## SiteDataManager (app abstraction)
+## Site data
 
-Single entry for:
+`SiteDataManager` is the app entry for listing / clearing cookies, local and
+session storage, and HTTP cache. IndexedDB is enabled in Servo prefs; app-level
+partitioning beyond the profile `config_dir` is not claimed. Service workers
+remain experimental / off in this Servo 0.5 build.
 
-- list / clear cookies
-- clear local/session site data
-- clear HTTP cache (via engine)
-- future: service workers, permissions bulk reset
-
-Backed by Servo `SiteDataManager` + `NetworkManager` where available.
-
-## Partitioning (Servo 0.5 — audit)
-
-| Storage | App control | Engine |
-|---------|-------------|--------|
-| Cookies | clear/list via SiteDataManager | SOP / engine cookie jar — **PARTIAL** app view |
-| localStorage | clear via StorageType::Local | **PARTIAL** |
-| sessionStorage | clear via StorageType::Session | **PARTIAL** |
-| IndexedDB | not fully exposed in our wrapper yet | **NOT SUPPORTED** at app layer |
-| Cache API / SW | not wrapped | **NOT SUPPORTED** / experimental in engine |
-| CHIPS / storage keys | none | **NOT SUPPORTED** in app |
-
-Do not claim full storage partitioning until engine + app both enforce it.
+Clearing a container removes `content/`, `storage/`, and `cache/` for that
+profile only.
 
 ## Credentials
 
-SQLite may store: id, origin, username, note, timestamps, keyring account key.  
-SQLite must **not** store password plaintext after migration.
+SQLite may store id, origin, username, note, timestamps, and the keyring
+account key. SQLite must not store password plaintext after migration.

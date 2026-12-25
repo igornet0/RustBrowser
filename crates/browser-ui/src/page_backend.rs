@@ -1,6 +1,7 @@
 //! Production page backend: Content Process via IPC (default) or legacy in-process Servo.
 //!
-//! After P1.1 the default path never constructs `Servo` / `WebView` in the Browser process.
+//! Default desktop path constructs Servo in-process. Isolated mode
+//! (`RUST_BROWSER_CONTENT=isolated`, or VPN/proxy) keeps Servo in a Content Process.
 
 use browser_core::Route;
 use browser_core::{BrowserError, BrowserResult, TabId};
